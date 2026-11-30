@@ -1,0 +1,440 @@
+# -*- coding: utf-8 -*-
+# Copyright 2026 Google Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Tests for the gcp module - cloudasset.py."""
+
+import typing
+import unittest
+from unittest import mock
+
+from google.auth.exceptions import DefaultCredentialsError
+from google.auth.exceptions import RefreshError
+from googleapiclient.errors import HttpError
+
+from libcloudforensics import errors
+from libcloudforensics.providers.gcp.internal import cloudasset
+from libcloudforensics.providers.gcp.internal import project as gcp_project
+
+
+def _MakeRbacAsset(
+    asset_type: str,
+    name: str,
+    data: dict[str, typing.Any]) -> dict[str, typing.Any]:
+  """Builds a minimal CAI RBAC asset dictionary for tests."""
+  return {
+      'name': (
+          '//container.googleapis.com/projects/fake-proj/locations/us-central1/'
+          'clusters/c1/rbac.authorization.k8s.io/{0:s}'.format(name)),
+      'assetType': asset_type,
+      'resource': {'data': data},
+  }
+
+
+class GoogleCloudAssetTest(unittest.TestCase):
+  """Tests for GoogleCloudAsset, grouping helpers, and RBAC analysis."""
+
+  @typing.no_type_check
+  @mock.patch('libcloudforensics.providers.gcp.internal.common.CreateService')
+  def testCaiApiUsesTwoArgCreateService(self, mock_create_service):
+    """Ensures CaiApi preserves the 2-arg common.CreateService contract."""
+    client = cloudasset.GoogleCloudAsset('fake-project')
+    client.CaiApi()
+    mock_create_service.assert_called_once_with('cloudasset', 'v1')
+
+  @typing.no_type_check
+  @mock.patch.object(cloudasset.GoogleCloudAsset, 'CaiApi')
+  def testListAssetsPaginationHeadersAndReadTime(self, mock_cai_api):
+    """Tests pagination, pageSize capping, billing header, and readTime."""
+    req_page1 = mock.MagicMock()
+    req_page1.headers = {}
+    req_page1.execute.return_value = {
+        'assets': [{'name': 'asset-1', 'assetType': 'k8s.io/Pod'}],
+        'nextPageToken': 'token-2',
+    }
+    req_page2 = mock.MagicMock()
+    req_page2.headers = {}
+    req_page2.execute.return_value = {
+        'assets': [{'name': 'asset-2', 'assetType': 'k8s.io/Node'}],
+    }
+
+    list_fn = mock_cai_api.return_value.assets.return_value.list
+    list_fn.side_effect = [req_page1, req_page2]
+
+    cai = cloudasset.GoogleCloudAsset(
+        'target-proj', billing_project='default-billing')
+    assets = cai.ListAssets(
+        asset_types=['k8s.io/Pod', 'k8s.io/Node'],
+        read_time='2026-11-01T00:00:00Z',
+        billing_project='override-billing',
+        page_size=5000,
+    )
+
+    self.assertEqual(len(assets), 2)
+    self.assertEqual(assets[0]['name'], 'asset-1')
+    self.assertEqual(assets[1]['name'], 'asset-2')
+    self.assertEqual(
+        req_page1.headers['X-Goog-User-Project'], 'override-billing')
+    self.assertEqual(
+        req_page2.headers['X-Goog-User-Project'], 'override-billing')
+
+    first_call = list_fn.call_args_list[0].kwargs
+    second_call = list_fn.call_args_list[1].kwargs
+    self.assertEqual(first_call['parent'], 'projects/target-proj')
+    self.assertEqual(first_call['contentType'], 'RESOURCE')
+    self.assertEqual(first_call['pageSize'], 1000)
+    self.assertEqual(first_call['readTime'], '2026-11-01T00:00:00Z')
+    self.assertEqual(
+        first_call['assetTypes'], ['k8s.io/Pod', 'k8s.io/Node'])
+    self.assertNotIn('pageToken', first_call)
+    self.assertEqual(second_call['pageToken'], 'token-2')
+
+  @typing.no_type_check
+  @mock.patch.object(cloudasset.GoogleCloudAsset, 'CaiApi')
+  def testListAssetsDefaultBillingProjectAndErrors(self, mock_cai_api):
+    """Tests default billing_project header and credential/HTTP errors."""
+    req = mock.MagicMock()
+    req.headers = {}
+    req.execute.return_value = {'assets': []}
+    mock_cai_api.return_value.assets.return_value.list.return_value = req
+
+    cai = cloudasset.GoogleCloudAsset(
+        'target-proj', billing_project='billing-proj')
+    cai.ListAssets()
+    self.assertEqual(req.headers['X-Goog-User-Project'], 'billing-proj')
+
+    req.execute.side_effect = DefaultCredentialsError('no creds')
+    with self.assertRaises(errors.CredentialsConfigurationError):
+      cai.ListAssets()
+
+    req.execute.side_effect = RefreshError('expired')
+    with self.assertRaises(errors.CredentialsConfigurationError):
+      cai.ListAssets()
+
+    req.execute.side_effect = HttpError(
+        resp=mock.Mock(status=403), content=b'Permission denied')
+    with self.assertRaises(HttpError):
+      cai.ListAssets()
+
+  def testParseGkeClusterFromAssetName(self) -> None:
+    """Tests regional, zonal, numeric project, and non-GKE asset names."""
+    self.assertEqual(
+        cloudasset.ParseGkeClusterFromAssetName(
+            '//container.googleapis.com/projects/my-proj/locations/'
+            'us-central1/clusters/prod-1'),
+        ('us-central1', 'prod-1'))
+    self.assertEqual(
+        cloudasset.ParseGkeClusterFromAssetName(
+            '//container.googleapis.com/projects/123456/zones/us-east1-b/'
+            'clusters/zonal-c/k8s/namespaces/default/pods/web-1'),
+        ('us-east1-b', 'zonal-c'))
+    self.assertIsNone(
+        cloudasset.ParseGkeClusterFromAssetName(
+            '//compute.googleapis.com/projects/my-proj/zones/us-central1-a/'
+            'instances/vm-1'))
+
+  def testGroupGkeAssetsByCluster(self) -> None:
+    """Tests grouping multi-cluster CAI assets by (location, cluster)."""
+    raw_assets = [
+        {
+            'name': (
+                '//container.googleapis.com/projects/p1/locations/us-central1/'
+                'clusters/c1'),
+            'assetType': 'container.googleapis.com/Cluster',
+        },
+        {
+            'name': (
+                '//container.googleapis.com/projects/p1/locations/us-central1/'
+                'clusters/c1/k8s/namespaces/default/pods/p1'),
+            'assetType': 'k8s.io/Pod',
+        },
+        {
+            'name': (
+                '//container.googleapis.com/projects/p1/zones/europe-west1-b/'
+                'clusters/c2/k8s/nodes/n1'),
+            'assetType': 'k8s.io/Node',
+        },
+        {
+            'name': '//storage.googleapis.com/some-bucket',
+            'assetType': 'storage.googleapis.com/Bucket',
+        },
+    ]
+
+    grouped = cloudasset.GroupGkeAssetsByCluster(raw_assets)
+    self.assertEqual(
+        set(grouped.keys()),
+        {('us-central1', 'c1'), ('europe-west1-b', 'c2')})
+    self.assertEqual(len(grouped[('us-central1', 'c1')]['clusters']), 1)
+    self.assertEqual(len(grouped[('us-central1', 'c1')]['pods']), 1)
+    self.assertEqual(len(grouped[('europe-west1-b', 'c2')]['nodes']), 1)
+
+  @typing.no_type_check
+  @mock.patch.object(cloudasset.GoogleCloudAsset, 'ListAssets')
+  def testListGkeClusterAssetsFilteringAndGrouping(self, mock_list_assets):
+    """Tests ListGkeClusterAssets filters by cluster/location and groups."""
+    mock_list_assets.return_value = [
+        {
+            'name': (
+                '//container.googleapis.com/projects/p1/locations/us-central1/'
+                'clusters/target-c'),
+            'assetType': 'container.googleapis.com/Cluster',
+        },
+        {
+            'name': (
+                '//container.googleapis.com/projects/p1/locations/us-central1/'
+                'clusters/target-c/k8s/namespaces/default/pods/app'),
+            'assetType': 'k8s.io/Pod',
+        },
+        {
+            'name': (
+                '//container.googleapis.com/projects/p1/locations/us-central1/'
+                'clusters/other-c/k8s/namespaces/default/pods/other'),
+            'assetType': 'k8s.io/Pod',
+        },
+        {
+            'name': (
+                '//container.googleapis.com/projects/p1/locations/us-east1/'
+                'clusters/target-c/k8s/namespaces/default/pods/wrong-loc'),
+            'assetType': 'k8s.io/Pod',
+        },
+        {
+            'name': (
+                '//container.googleapis.com/projects/p1/locations/us-central1/'
+                'clusters/target-c/apps/namespaces/default/deployments/web'),
+            'assetType': 'apps.k8s.io/Deployment',
+        },
+    ]
+
+    cai = cloudasset.GoogleCloudAsset('p1')
+    grouped = cai.ListGkeClusterAssets(
+        cluster_name='target-c',
+        location='us-central1',
+        read_time='2026-11-15T12:00:00Z',
+        billing_project='quota-proj',
+    )
+
+    mock_list_assets.assert_called_once_with(
+        asset_types=cloudasset.GKE_ALL_ASSET_TYPES,
+        content_type='RESOURCE',
+        read_time='2026-11-15T12:00:00Z',
+        billing_project='quota-proj',
+    )
+    self.assertEqual(len(grouped['clusters']), 1)
+    self.assertEqual(len(grouped['pods']), 1)
+    self.assertEqual(len(grouped['workloads']), 1)
+    self.assertEqual(grouped['nodes'], [])
+
+  @typing.no_type_check
+  @mock.patch.object(cloudasset.GoogleCloudAsset, 'ListAssets')
+  def testListGkeClusterAssetsToggleOptionalTypes(self, mock_list_assets):
+    """Tests include_workloads=False and include_rbac=False."""
+    mock_list_assets.return_value = []
+    cai = cloudasset.GoogleCloudAsset('p1')
+    cai.ListGkeClusterAssets(include_workloads=False, include_rbac=False)
+    mock_list_assets.assert_called_once_with(
+        asset_types=cloudasset.GKE_CORE_ASSET_TYPES,
+        content_type='RESOURCE',
+        read_time=None,
+        billing_project=None,
+    )
+
+  def testFindInsecureRbacBindings(self) -> None:
+    """Tests positive detections and default GKE allowlist filtering."""
+    rbac_assets = [
+        # Default GKE public discovery binding -> MUST be ignored
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/ClusterRoleBinding',
+            'clusterrolebindings/system-public-info',
+            {
+                'metadata': {'name': 'system:public-info-viewer'},
+                'roleRef': {
+                    'kind': 'ClusterRole',
+                    'name': 'system:public-info-viewer',
+                },
+                'subjects': [
+                    {'kind': 'Group', 'name': 'system:unauthenticated'},
+                    {'kind': 'Group', 'name': 'system:authenticated'},
+                ],
+            }),
+        # Default system:masters & kube-system SA cluster-admin -> ignored
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/ClusterRoleBinding',
+            'clusterrolebindings/cluster-admin',
+            {
+                'metadata': {'name': 'cluster-admin'},
+                'roleRef': {'kind': 'ClusterRole', 'name': 'cluster-admin'},
+                'subjects': [
+                    {'kind': 'Group', 'name': 'system:masters'},
+                    {
+                        'kind': 'ServiceAccount',
+                        'name': 'gke-controller',
+                        'namespace': 'kube-system',
+                    },
+                    {
+                        'kind': 'ServiceAccount',
+                        'name': 'cim-agent',
+                        'namespace': 'gke-managed-cim',
+                    },
+                ],
+            }),
+        # Insecure: system:anonymous bound to non-default role -> flagged
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/ClusterRoleBinding',
+            'clusterrolebindings/anon-view',
+            {
+                'metadata': {'name': 'anon-view'},
+                'roleRef': {'kind': 'ClusterRole', 'name': 'view'},
+                'subjects': [{'kind': 'User', 'name': 'system:anonymous'}],
+            }),
+        # Insecure: system:serviceaccounts bound to custom role -> flagged
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/ClusterRoleBinding',
+            'clusterrolebindings/all-sas-admin',
+            {
+                'metadata': {'name': 'all-sas-admin'},
+                'roleRef': {'kind': 'ClusterRole', 'name': 'cluster-admin'},
+                'subjects': [
+                    {'kind': 'Group', 'name': 'system:serviceaccounts'},
+                ],
+            }),
+        # Insecure: non-system user bound to cluster-admin -> flagged
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/ClusterRoleBinding',
+            'clusterrolebindings/dev-admin',
+            {
+                'metadata': {'name': 'dev-admin'},
+                'roleRef': {'kind': 'ClusterRole', 'name': 'cluster-admin'},
+                'subjects': [
+                    {'kind': 'User', 'name': 'alice@example.com'},
+                    {
+                        'kind': 'ServiceAccount',
+                        'name': 'app-sa',
+                        'namespace': 'default',
+                    },
+                ],
+            }),
+        # Custom ClusterRole granting nodes/proxy + impersonate + token create
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/ClusterRole',
+            'clusterroles/custom-escalator',
+            {
+                'metadata': {'name': 'custom-escalator'},
+                'rules': [
+                    {
+                        'apiGroups': [''],
+                        'resources': ['nodes/proxy', 'serviceaccounts/token'],
+                        'verbs': ['get', 'create'],
+                    },
+                    {
+                        'apiGroups': [''],
+                        'resources': ['users'],
+                        'verbs': ['impersonate', 'escalate'],
+                    },
+                ],
+            }),
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/ClusterRoleBinding',
+            'clusterrolebindings/escalator-binding',
+            {
+                'metadata': {'name': 'escalator-binding'},
+                'roleRef': {
+                    'kind': 'ClusterRole',
+                    'name': 'custom-escalator',
+                },
+                'subjects': [{'kind': 'User', 'name': 'bob@example.com'}],
+            }),
+        # Custom namespaced Role granting wildcard verb/resource -> flagged
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/Role',
+            'namespaces/prod/roles/ns-wildcard',
+            {
+                'metadata': {'name': 'ns-wildcard', 'namespace': 'prod'},
+                'rules': [
+                    {'apiGroups': ['*'], 'resources': ['*'], 'verbs': ['*']},
+                ],
+            }),
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/RoleBinding',
+            'namespaces/prod/rolebindings/prod-wildcard-rb',
+            {
+                'metadata': {'name': 'prod-wildcard-rb', 'namespace': 'prod'},
+                'roleRef': {'kind': 'Role', 'name': 'ns-wildcard'},
+                'subjects': [
+                    {'kind': 'ServiceAccount', 'name': 'worker-sa'},
+                ],
+            }),
+        # Spoofed namespaced Role named system:discovery bound to
+        # system:authenticated -> MUST NOT be allowlisted
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/RoleBinding',
+            'namespaces/prod/rolebindings/spoofed-discovery',
+            {
+                'metadata': {
+                    'name': 'spoofed-discovery',
+                    'namespace': 'prod',
+                },
+                'roleRef': {'kind': 'Role', 'name': 'system:discovery'},
+                'subjects': [
+                    {'kind': 'Group', 'name': 'system:authenticated'},
+                ],
+            }),
+    ]
+
+    # Verify both raw list and grouped dict inputs produce identical findings.
+    findings = cloudasset.FindInsecureRbacBindings(rbac_assets)
+    grouped_findings = cloudasset.FindInsecureRbacBindings(
+        cloudasset.GroupGkeAssetsByType(rbac_assets))
+    self.assertEqual(findings, grouped_findings)
+
+    by_key = {
+        (f['binding_name'], f['subject_name']): f for f in findings
+    }
+    self.assertEqual(len(findings), 7)
+
+    self.assertIn(('anon-view', 'system:anonymous'), by_key)
+    self.assertIn(
+        'Public/wildcard subject',
+        by_key[('anon-view', 'system:anonymous')]['reason'])
+
+    self.assertIn(('all-sas-admin', 'system:serviceaccounts'), by_key)
+    self.assertIn(
+        'Bound to cluster-admin',
+        by_key[('all-sas-admin', 'system:serviceaccounts')]['reason'])
+
+    self.assertIn(('dev-admin', 'alice@example.com'), by_key)
+    self.assertIn(('dev-admin', 'default/app-sa'), by_key)
+
+    escalator = by_key[('escalator-binding', 'bob@example.com')]
+    self.assertIn('nodes/proxy', escalator['reason'])
+    self.assertIn('serviceaccounts/token', escalator['reason'])
+    self.assertIn('escalate, impersonate', escalator['reason'])
+
+    ns_wild = by_key[('prod-wildcard-rb', 'prod/worker-sa')]
+    self.assertEqual(ns_wild['binding_kind'], 'RoleBinding')
+    self.assertEqual(ns_wild['namespace'], 'prod')
+    self.assertIn('wildcard verb', ns_wild['reason'])
+    self.assertIn('wildcard resource', ns_wild['reason'])
+
+    self.assertIn(('spoofed-discovery', 'system:authenticated'), by_key)
+
+  def testProjectCloudAssetProperty(self) -> None:
+    """Tests GoogleCloudProject.cloudasset lazy initialization."""
+    proj = gcp_project.GoogleCloudProject('fake-project')
+    cai = proj.cloudasset
+    self.assertIsInstance(cai, cloudasset.GoogleCloudAsset)
+    self.assertEqual(cai.project_id, 'fake-project')
+    self.assertIs(proj.cloudasset, cai)
+
+
+if __name__ == '__main__':
+  unittest.main()

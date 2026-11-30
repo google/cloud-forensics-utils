@@ -10,6 +10,14 @@ libcloudforensics.providers.gcp.internal.build module
    :undoc-members:
    :show-inheritance:
 
+libcloudforensics.providers.gcp.internal.cloudasset module
+----------------------------------------------------------
+
+.. automodule:: libcloudforensics.providers.gcp.internal.cloudasset
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 libcloudforensics.providers.gcp.internal.cloudsql module
 -----------------------------------------------------
 
