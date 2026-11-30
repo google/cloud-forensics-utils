@@ -13,9 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Google Kubernetes Engine functionalities."""
-from typing import Optional, TYPE_CHECKING, Any, Dict
+from typing import Any, Dict, Optional, TYPE_CHECKING
 
+from google.auth.exceptions import DefaultCredentialsError
+from google.auth.exceptions import RefreshError
+from google.auth.transport import requests as google_auth_requests
 from googleapiclient.errors import HttpError
+import urllib3
 
 from kubernetes import client
 from kubernetes.config import kube_config
@@ -31,6 +35,182 @@ if TYPE_CHECKING:
 
 logging_utils.SetUpLogger(__name__)
 logger = logging_utils.GetLogger(__name__)
+
+CLOUD_PLATFORM_SCOPES = ['https://www.googleapis.com/auth/cloud-platform']
+
+
+def _GetNestedValue(
+    data: Dict[str, Any], *keys: str, default: Any = None) -> Any:
+  """Gets a nested value from a dictionary using a sequence of keys.
+
+  Args:
+    data (Dict[str, Any]): Source dictionary (e.g. GKE cluster resource data).
+    *keys (str): The key path to the nested value.
+    default (Any): Optional. Value returned if any key along the path is
+        missing. Defaults to None.
+
+  Returns:
+    Any: The value at the end of the key path, or ``default`` if absent.
+
+  Raises:
+    KeyError: If an intermediate object along the key path is not a dict.
+  """
+  current: Any = data
+  for key in keys:
+    if isinstance(current, dict):
+      if key in current:
+        current = current[key]
+      else:
+        return default
+    else:
+      raise KeyError('Nested object was not a dict.')
+  return current
+
+
+def IsAutopilotEnabled(cluster_data: Dict[str, Any]) -> bool:
+  """Returns whether GKE Autopilot is enabled on the cluster.
+
+  Args:
+    cluster_data (Dict[str, Any]): GKE cluster resource dictionary (from
+        ``GkeCluster.GetOperation()`` or CAI
+        ``container.googleapis.com/Cluster`` ``resource.data``).
+
+  Returns:
+    bool: True if Autopilot is enabled, False otherwise.
+  """
+  return bool(_GetNestedValue(cluster_data, 'autopilot', 'enabled',
+                              default=False))
+
+
+def IsWorkloadIdentityEnabled(cluster_data: Dict[str, Any]) -> bool:
+  """Returns whether GKE Workload Identity is enabled on the cluster.
+
+  Args:
+    cluster_data (Dict[str, Any]): GKE cluster resource dictionary.
+
+  Returns:
+    bool: True if Workload Identity is enabled, False otherwise.
+  """
+  node_mode = _GetNestedValue(
+      cluster_data, 'nodeConfig', 'workloadMetadataConfig', 'mode')
+  workload_pool = _GetNestedValue(
+      cluster_data, 'workloadIdentityConfig', 'workloadPool')
+  return bool(node_mode == 'GKE_METADATA' or workload_pool)
+
+
+def IsLegacyEndpointsDisabled(cluster_data: Dict[str, Any]) -> bool:
+  """Returns whether legacy metadata endpoints are disabled on the cluster.
+
+  Args:
+    cluster_data (Dict[str, Any]): GKE cluster resource dictionary.
+
+  Returns:
+    bool: True if legacy endpoints are disabled, False otherwise.
+  """
+  if IsAutopilotEnabled(cluster_data):
+    return True
+  return bool(
+      _GetNestedValue(
+          cluster_data, 'nodeConfig', 'metadata',
+          'disable-legacy-endpoints') == 'true')
+
+
+def IsNetworkPolicyEnabled(cluster_data: Dict[str, Any]) -> bool:
+  """Returns whether network policy enforcement is enabled on the cluster.
+
+  Checks both legacy ``networkPolicy.enabled`` and GKE Dataplane V2
+  (``networkConfig.datapathProvider == 'ADVANCED_DATAPATH'``).
+
+  Args:
+    cluster_data (Dict[str, Any]): GKE cluster resource dictionary.
+
+  Returns:
+    bool: True if network policies or Dataplane V2 are enabled, False
+        otherwise.
+  """
+  if _GetNestedValue(cluster_data, 'networkPolicy', 'enabled', default=False):
+    return True
+  return bool(
+      _GetNestedValue(cluster_data, 'networkConfig', 'datapathProvider')
+      == 'ADVANCED_DATAPATH')
+
+
+def IsPrivateEndpointEnabled(cluster_data: Dict[str, Any]) -> bool:
+  """Returns whether the cluster uses a private-only IP control plane endpoint.
+
+  Args:
+    cluster_data (Dict[str, Any]): GKE cluster resource dictionary.
+
+  Returns:
+    bool: True if the control plane IP endpoint is private-only, False
+        otherwise.
+  """
+  if _GetNestedValue(
+      cluster_data, 'privateClusterConfig', 'enablePrivateEndpoint',
+      default=False):
+    return True
+  ip_cfg = _GetNestedValue(
+      cluster_data, 'controlPlaneEndpointsConfig', 'ipEndpointsConfig',
+      default={})
+  if isinstance(ip_cfg, dict) and ip_cfg.get('enabled') is True:
+    if ip_cfg.get('enablePublicEndpoint') is False:
+      return True
+  return False
+
+
+def IsPrivateNodesEnabled(cluster_data: Dict[str, Any]) -> bool:
+  """Returns whether the cluster uses private worker nodes.
+
+  Args:
+    cluster_data (Dict[str, Any]): GKE cluster resource dictionary.
+
+  Returns:
+    bool: True if private nodes are enabled, False otherwise.
+  """
+  if _GetNestedValue(
+      cluster_data, 'privateClusterConfig', 'enablePrivateNodes',
+      default=False):
+    return True
+  return bool(
+      _GetNestedValue(
+          cluster_data, 'networkConfig', 'defaultEnablePrivateNodes',
+          default=False))
+
+
+def IsDnsExternalTrafficAllowed(cluster_data: Dict[str, Any]) -> bool:
+  """Returns whether external traffic is allowed to the cluster DNS endpoint.
+
+  Args:
+    cluster_data (Dict[str, Any]): GKE cluster resource dictionary.
+
+  Returns:
+    bool: True if a DNS endpoint is configured and allows external traffic,
+        False otherwise.
+  """
+  dns_cfg = _GetNestedValue(
+      cluster_data, 'controlPlaneEndpointsConfig', 'dnsEndpointConfig',
+      default={})
+  if not isinstance(dns_cfg, dict):
+    return False
+  return bool(dns_cfg.get('endpoint') and dns_cfg.get('allowExternalTraffic'))
+
+
+def IsMasterAuthorizedNetworksEnabled(cluster_data: Dict[str, Any]) -> bool:
+  """Returns whether Master Authorized Networks are enabled on the cluster.
+
+  Args:
+    cluster_data (Dict[str, Any]): GKE cluster resource dictionary.
+
+  Returns:
+    bool: True if Master Authorized Networks are enabled, False otherwise.
+  """
+  if _GetNestedValue(
+      cluster_data, 'masterAuthorizedNetworksConfig', 'enabled', default=False):
+    return True
+  return bool(
+      _GetNestedValue(
+          cluster_data, 'controlPlaneEndpointsConfig', 'ipEndpointsConfig',
+          'authorizedNetworksConfig', 'enabled', default=False))
 
 
 class GoogleKubernetesEngine:
@@ -61,18 +241,49 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
     cluster_id (str): The name of the GKE cluster.
   """
 
-  def __init__(self, project_id: str, location: str, cluster_id: str) -> None:
+  def __init__(
+      self,
+      project_id: str,
+      location: str,
+      cluster_id: str,
+      use_dns_endpoint: Optional[bool] = None) -> None:
     """Creates a GKE cluster resource.
 
     Args:
       project_id (str): The GCP project name.
-      location (str): The GCP zone for this cluster.
+      location (str): The GCP zone or region for this cluster.
       cluster_id (str): The name of the GKE cluster.
+      use_dns_endpoint (Optional[bool]): Optional. If True, force connecting
+          via the cluster's GKE DNS endpoint. If False, force connecting via
+          the IP endpoint. If None (default), automatically prefer the DNS
+          endpoint when ``allowExternalTraffic`` is enabled.
+
+    Raises:
+      OperationFailedError: If connecting to a private-endpoint-only cluster
+          fails due to a network/timeout error.
     """
     self.project_id = project_id
     self.location = location
     self.cluster_id = cluster_id
-    cluster.K8sCluster.__init__(self, self._GetK8sApiClient())
+    self._use_dns_endpoint = use_dns_endpoint
+    self._is_private_ip_connection = False
+    if use_dns_endpoint is None:
+      api_client = self._GetK8sApiClient()
+    else:
+      api_client = self._GetK8sApiClient(use_dns_endpoint=use_dns_endpoint)
+    try:
+      cluster.K8sCluster.__init__(self, api_client)
+    except (urllib3.exceptions.MaxRetryError,
+            urllib3.exceptions.HTTPError,
+            OSError) as exception:
+      if self._is_private_ip_connection:
+        raise errors.OperationFailedError(
+            'Unable to reach private GKE control-plane endpoint for {0:s}: '
+            '{1!s}. Ensure you have VPC connectivity to the cluster, or use '
+            'Cloud Asset Inventory for read-only enumeration.'.format(
+                self.name, exception),
+            __name__) from exception
+      raise
 
   @property
   def name(self) -> str:
@@ -87,19 +298,97 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
         self.cluster_id,
     )
 
-  def _GetK8sApiClient(self) -> client.ApiClient:
-    """Builds an authenticated Kubernetes API client.
+  def _BuildDnsApiClient(self, dns_endpoint: str) -> client.ApiClient:
+    """Builds a Kubernetes API client targeting a GKE DNS endpoint.
 
-    This method builds a kubeconfig file similarly to
-    `gcloud container clusters get-credentials CLUSTER_NAME`, and then
-    creates a Kubernetes API client from it. This API client can then be
-    used in the Kubernetes classes
+    Uses Google public PKI (standard TLS verification, without overriding
+    ``ssl_ca_cert`` with ``clusterCaCertificate``) and OAuth2 Bearer tokens
+    obtained via ``common.default``.
+
+    Args:
+      dns_endpoint (str): The GKE DNS control plane hostname
+          (e.g. ``gke-xxx.us-central1.gke.goog``).
 
     Returns:
       client.ApiClient: An authenticated Kubernetes API client.
+
+    Raises:
+      CredentialsConfigurationError: If OAuth2 credentials cannot be obtained
+          or refreshed.
+    """
+    try:
+      creds, _ = common.default(  # type: ignore [attr-defined]
+          scopes=CLOUD_PLATFORM_SCOPES)
+      if not creds.valid or not creds.token:
+        creds.refresh(  # type: ignore [no-untyped-call]
+            google_auth_requests.Request())
+    except (DefaultCredentialsError, RefreshError) as exception:
+      raise errors.CredentialsConfigurationError(
+          'Could not obtain OAuth2 token for GKE DNS endpoint {0:s}: '
+          '{1!s}'.format(dns_endpoint, exception),
+          __name__) from exception
+
+    configuration = client.Configuration()
+    configuration.host = 'https://{0:s}'.format(dns_endpoint)
+    configuration.verify_ssl = True
+    configuration.api_key = {'authorization': creds.token}
+    configuration.api_key_prefix = {'authorization': 'Bearer'}
+    return client.ApiClient(configuration)
+
+  def _GetK8sApiClient(
+      self, use_dns_endpoint: Optional[bool] = None) -> client.ApiClient:
+    """Builds an authenticated Kubernetes API client.
+
+    Prefers the GKE DNS endpoint when ``use_dns_endpoint`` is True or when
+    ``use_dns_endpoint`` is None and ``dnsEndpointConfig.allowExternalTraffic``
+    is enabled. Otherwise falls back to building a kubeconfig targeting the
+    cluster IP ``endpoint`` with ``masterAuth.clusterCaCertificate``.
+
+    Args:
+      use_dns_endpoint (Optional[bool]): Optional override for DNS endpoint
+          selection.
+
+    Returns:
+      client.ApiClient: An authenticated Kubernetes API client.
+
+    Raises:
+      ResourceNotFoundError: If ``use_dns_endpoint`` is True but the cluster
+          has no ``dnsEndpointConfig.endpoint``.
     """
     # Retrieve cluster information via GKE API
     get_op = self.GetOperation()
+    dns_cfg = _GetNestedValue(
+        get_op, 'controlPlaneEndpointsConfig', 'dnsEndpointConfig', default={})
+    dns_endpoint = (
+        dns_cfg.get('endpoint') if isinstance(dns_cfg, dict) else None)
+    allow_external = (
+        bool(dns_cfg.get('allowExternalTraffic'))
+        if isinstance(dns_cfg, dict) else False)
+
+    if use_dns_endpoint is True:
+      if not dns_endpoint:
+        raise errors.ResourceNotFoundError(
+            'Cluster {0:s} does not have a DNS endpoint configured.'.format(
+                self.name),
+            __name__)
+      self._is_private_ip_connection = False
+      return self._BuildDnsApiClient(dns_endpoint)
+
+    if use_dns_endpoint is None and dns_endpoint and allow_external:
+      self._is_private_ip_connection = False
+      return self._BuildDnsApiClient(dns_endpoint)
+
+    if IsPrivateEndpointEnabled(get_op) and not allow_external:
+      self._is_private_ip_connection = True
+      logger.warning(
+          'Cluster %s uses a private control-plane endpoint without external '
+          'DNS traffic enabled. Direct Kubernetes API access requires VPC '
+          'connectivity; for read-only enumeration without VPC access, use '
+          'Cloud Asset Inventory.',
+          self.name)
+    else:
+      self._is_private_ip_connection = False
+
     # Extract fields for kubeconfig
     ca_data = get_op['masterAuth']['clusterCaCertificate']
     # Context string is built the same way that gcloud does
@@ -143,6 +432,10 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
 
     Returns:
       Dict[str, Any]: GKE API response to 'get' operation for this cluster.
+
+    Raises:
+      ResourceNotFoundError: If the cluster is not found or an API error
+          occurs.
     """
     clusters = self.GkeApi().projects().locations().clusters()  # pylint: disable=no-member
     request = clusters.get(name=self.name)
@@ -227,46 +520,69 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
 
     Returns:
       Any: The value at the end of the key path, or the default value if
-          a key was not present
+          a key was not present.
 
     Raises:
       KeyError: If an object along the key path was not a dict.
     """
-    current = self.GetOperation()
-    for key in keys:
-      if isinstance(current, dict):
-        if key in current:
-          current = current[key]
-        else:
-          return default
-      else:
-        raise KeyError('Nested object was not a dict.')
-    return current
+    return _GetNestedValue(self.GetOperation(), *keys, default=default)
 
   def IsWorkloadIdentityEnabled(self) -> bool:
-    """Returns whether the workload identity is enabled.
+    """Returns whether workload identity is enabled.
 
     Returns:
       bool: True if workload identity is enabled, False otherwise.
     """
-    return bool(
-        self._GetValue(
-            'nodeConfig',
-            'workloadMetadataConfig',
-            'mode') == 'GKE_METADATA')
+    return IsWorkloadIdentityEnabled(self.GetOperation())
 
   def IsLegacyEndpointsDisabled(self) -> bool:
-    """Returns whether legacy endpoints are enabled.
+    """Returns whether legacy endpoints are disabled.
 
     Returns:
       bool: True if legacy endpoints are disabled, False otherwise.
     """
-    return bool(
-        self._GetValue(
-            'nodeConfig',
-            'metadata',
-            'disable-legacy-endpoints') == 'true')
+    return IsLegacyEndpointsDisabled(self.GetOperation())
 
   def IsNetworkPolicyEnabled(self) -> bool:
     """Override of abstract method."""
-    return bool(self._GetValue('networkPolicy', 'enabled', default=False))
+    return IsNetworkPolicyEnabled(self.GetOperation())
+
+  def IsPrivateEndpointEnabled(self) -> bool:
+    """Returns whether the cluster uses a private-only control plane IP.
+
+    Returns:
+      bool: True if the control plane IP endpoint is private-only.
+    """
+    return IsPrivateEndpointEnabled(self.GetOperation())
+
+  def IsPrivateNodesEnabled(self) -> bool:
+    """Returns whether private nodes are enabled on this cluster.
+
+    Returns:
+      bool: True if private nodes are enabled.
+    """
+    return IsPrivateNodesEnabled(self.GetOperation())
+
+  def IsDnsExternalTrafficAllowed(self) -> bool:
+    """Returns whether external traffic is allowed to the DNS endpoint.
+
+    Returns:
+      bool: True if a DNS endpoint is configured with external traffic allowed.
+    """
+    return IsDnsExternalTrafficAllowed(self.GetOperation())
+
+  def IsAutopilotEnabled(self) -> bool:
+    """Returns whether Autopilot is enabled on this cluster.
+
+    Returns:
+      bool: True if Autopilot is enabled.
+    """
+    return IsAutopilotEnabled(self.GetOperation())
+
+  def IsMasterAuthorizedNetworksEnabled(self) -> bool:
+    """Returns whether Master Authorized Networks are enabled on this cluster.
+
+    Returns:
+      bool: True if Master Authorized Networks are enabled.
+    """
+    return IsMasterAuthorizedNetworksEnabled(self.GetOperation())

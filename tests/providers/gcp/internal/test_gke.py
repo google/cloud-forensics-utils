@@ -19,6 +19,7 @@ import unittest
 from unittest import mock
 
 from googleapiclient.errors import HttpError
+import urllib3
 
 import libcloudforensics.providers.kubernetes.cluster as k8s
 from libcloudforensics import errors
@@ -27,7 +28,6 @@ from libcloudforensics.providers.gcp.internal import gke
 
 class GoogleKubernetesEngineTest(unittest.TestCase):
   """Test Google Kubernetes Engine class."""
-
 
   @typing.no_type_check
   # The next two decorators enable GkeCluster to be instantiated
@@ -52,3 +52,218 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
         resp=mock.Mock(status=404), content=b'Cluster not found')
     with self.assertRaises(errors.ResourceNotFoundError):
       cluster.GetOperation()
+
+  @typing.no_type_check
+  @mock.patch.object(k8s.K8sCluster, '_AuthorizationCheck')
+  @mock.patch('libcloudforensics.providers.gcp.internal.common.default')
+  @mock.patch.object(gke.GkeCluster, 'GetOperation')
+  def testDnsEndpointSelectedWhenAllowExternalTraffic(
+      self, mock_get_op, mock_default, _):
+    """Tests DNS endpoint selection with OAuth2 Bearer auth and public PKI."""
+    mock_get_op.return_value = {
+        'endpoint': '10.0.0.2',
+        'masterAuth': {'clusterCaCertificate': 'ZmFrZS1jYQ=='},
+        'privateClusterConfig': {'enablePrivateEndpoint': True},
+        'controlPlaneEndpointsConfig': {
+            'dnsEndpointConfig': {
+                'endpoint': 'gke-abc.us-central1.gke.goog',
+                'allowExternalTraffic': True,
+            }
+        },
+    }
+    mock_creds = mock.MagicMock()
+    mock_creds.valid = False
+    mock_creds.token = None
+
+    def _FakeRefresh(_):
+      mock_creds.valid = True
+      mock_creds.token = 'oauth2-test-token'
+
+    mock_creds.refresh.side_effect = _FakeRefresh
+    mock_default.return_value = (mock_creds, 'fake-project-id')
+
+    cluster = gke.GkeCluster('fake-project-id', 'us-central1', 'private-dns')
+    cfg = cluster._api_client.configuration  # pylint: disable=protected-access
+    self.assertEqual(cfg.host, 'https://gke-abc.us-central1.gke.goog')
+    self.assertTrue(cfg.verify_ssl)
+    self.assertIsNone(cfg.ssl_ca_cert)
+    self.assertEqual(cfg.api_key, {'authorization': 'oauth2-test-token'})
+    self.assertEqual(cfg.api_key_prefix, {'authorization': 'Bearer'})
+    mock_default.assert_called_once_with(scopes=gke.CLOUD_PLATFORM_SCOPES)
+    mock_creds.refresh.assert_called_once()
+
+  @typing.no_type_check
+  @mock.patch.object(k8s.K8sCluster, '_AuthorizationCheck')
+  @mock.patch('libcloudforensics.providers.gcp.internal.common.default')
+  @mock.patch.object(gke.GkeCluster, 'GetOperation')
+  def testDnsEndpointSkipsRefreshForValidStaticToken(
+      self, mock_get_op, mock_default, _):
+    """Ensures pre-populated static OAuth2 tokens do not call refresh()."""
+    mock_get_op.return_value = {
+        'controlPlaneEndpointsConfig': {
+            'dnsEndpointConfig': {
+                'endpoint': 'gke-xyz.us-central1.gke.goog',
+                'allowExternalTraffic': False,
+            }
+        },
+    }
+    mock_creds = mock.MagicMock()
+    mock_creds.valid = True
+    mock_creds.token = 'static-loas-token'
+    mock_default.return_value = (mock_creds, 'fake-project-id')
+
+    cluster = gke.GkeCluster(
+        'fake-project-id', 'us-central1', 'dns-forced', use_dns_endpoint=True)
+    cfg = cluster._api_client.configuration  # pylint: disable=protected-access
+    self.assertEqual(cfg.host, 'https://gke-xyz.us-central1.gke.goog')
+    self.assertEqual(cfg.api_key, {'authorization': 'static-loas-token'})
+    mock_creds.refresh.assert_not_called()
+
+  @typing.no_type_check
+  @mock.patch.object(gke.GkeCluster, 'GetOperation')
+  def testForceDnsEndpointWithoutConfigRaises(self, mock_get_op):
+    """Tests use_dns_endpoint=True raises when cluster has no DNS endpoint."""
+    mock_get_op.return_value = {'endpoint': '35.1.2.3'}
+    with self.assertRaises(errors.ResourceNotFoundError):
+      gke.GkeCluster(
+          'fake-project-id', 'us-central1', 'no-dns', use_dns_endpoint=True)
+
+  @typing.no_type_check
+  @mock.patch.object(k8s.K8sCluster, '_AuthorizationCheck')
+  @mock.patch('kubernetes.config.kube_config.KubeConfigLoader')
+  @mock.patch.object(gke.GkeCluster, 'GetOperation')
+  def testIpEndpointFallbackWhenExternalDnsDisabled(
+      self, mock_get_op, mock_loader_cls, _):
+    """Tests IP kubeconfig fallback when allowExternalTraffic is False."""
+    mock_get_op.return_value = {
+        'endpoint': '35.192.0.10',
+        'masterAuth': {'clusterCaCertificate': 'ZmFrZS1jYQ=='},
+        'controlPlaneEndpointsConfig': {
+            'dnsEndpointConfig': {
+                'endpoint': 'gke-abc.us-central1.gke.goog',
+                'allowExternalTraffic': False,
+            }
+        },
+    }
+
+    gke.GkeCluster('fake-project-id', 'us-central1', 'public-ip-cluster')
+    loader_arg = mock_loader_cls.call_args[0][0]
+    self.assertEqual(
+        loader_arg['clusters'][0]['cluster']['server'], 'https://35.192.0.10')
+    self.assertEqual(
+        loader_arg['clusters'][0]['cluster']['certificate-authority-data'],
+        'ZmFrZS1jYQ==')
+
+  @typing.no_type_check
+  @mock.patch.object(k8s.K8sCluster, '_AuthorizationCheck')
+  @mock.patch('kubernetes.config.kube_config.KubeConfigLoader')
+  @mock.patch.object(gke.GkeCluster, 'GetOperation')
+  def testPrivateEndpointLogsWarningAndWrapsTimeout(
+      self, mock_get_op, mock_loader_cls, mock_auth_check):
+    """Tests private-endpoint cluster warns, still tries IP, wraps timeout."""
+    mock_get_op.return_value = {
+        'endpoint': '10.128.0.2',
+        'masterAuth': {'clusterCaCertificate': 'ZmFrZS1jYQ=='},
+        'privateClusterConfig': {'enablePrivateEndpoint': True},
+        'controlPlaneEndpointsConfig': {
+            'dnsEndpointConfig': {
+                'endpoint': 'gke-priv.us-central1.gke.goog',
+                'allowExternalTraffic': False,
+            }
+        },
+    }
+
+    # Case 1: Bastion/VPC connectivity works -> succeeds with warning logged
+    with self.assertLogs(gke.logger, level='WARNING') as log_ctx:
+      gke.GkeCluster('fake-project-id', 'us-central1', 'priv-cluster')
+    self.assertTrue(
+        any('Cloud Asset Inventory' in msg for msg in log_ctx.output))
+    mock_loader_cls.assert_called_once()
+
+    # Case 2: Unreachable outside VPC -> wraps MaxRetryError with CAI guidance
+    mock_auth_check.side_effect = urllib3.exceptions.MaxRetryError(
+        pool=None, url='https://10.128.0.2', reason=TimeoutError('timed out'))
+    with self.assertRaises(errors.OperationFailedError) as ctx:
+      gke.GkeCluster('fake-project-id', 'us-central1', 'priv-cluster')
+    self.assertIn('Cloud Asset Inventory', str(ctx.exception))
+
+  def testClusterPostureHelpers(self) -> None:
+    """Tests shared cluster posture functions on Standard & Autopilot dicts."""
+    standard_insecure: dict[str, typing.Any] = {
+        'endpoint': '35.1.2.3',
+        'nodeConfig': {},
+    }
+    self.assertFalse(gke.IsAutopilotEnabled(standard_insecure))
+    self.assertFalse(gke.IsWorkloadIdentityEnabled(standard_insecure))
+    self.assertFalse(gke.IsLegacyEndpointsDisabled(standard_insecure))
+    self.assertFalse(gke.IsNetworkPolicyEnabled(standard_insecure))
+    self.assertFalse(gke.IsPrivateEndpointEnabled(standard_insecure))
+    self.assertFalse(gke.IsPrivateNodesEnabled(standard_insecure))
+    self.assertFalse(gke.IsDnsExternalTrafficAllowed(standard_insecure))
+    self.assertFalse(gke.IsMasterAuthorizedNetworksEnabled(standard_insecure))
+
+    autopilot_private: dict[str, typing.Any] = {
+        'autopilot': {'enabled': True},
+        'workloadIdentityConfig': {'workloadPool': 'proj.svc.id.goog'},
+        'networkConfig': {
+            'datapathProvider': 'ADVANCED_DATAPATH',
+            'defaultEnablePrivateNodes': True,
+        },
+        'controlPlaneEndpointsConfig': {
+            'dnsEndpointConfig': {
+                'endpoint': 'gke-ap.us-central1.gke.goog',
+                'allowExternalTraffic': True,
+            },
+            'ipEndpointsConfig': {
+                'enabled': True,
+                'enablePublicEndpoint': False,
+                'authorizedNetworksConfig': {'enabled': True},
+            },
+        },
+    }
+    self.assertTrue(gke.IsAutopilotEnabled(autopilot_private))
+    self.assertTrue(gke.IsWorkloadIdentityEnabled(autopilot_private))
+    self.assertTrue(gke.IsLegacyEndpointsDisabled(autopilot_private))
+    self.assertTrue(gke.IsNetworkPolicyEnabled(autopilot_private))
+    self.assertTrue(gke.IsPrivateEndpointEnabled(autopilot_private))
+    self.assertTrue(gke.IsPrivateNodesEnabled(autopilot_private))
+    self.assertTrue(gke.IsDnsExternalTrafficAllowed(autopilot_private))
+    self.assertTrue(gke.IsMasterAuthorizedNetworksEnabled(autopilot_private))
+
+  @typing.no_type_check
+  @mock.patch.object(k8s.K8sCluster, '_AuthorizationCheck', mock.Mock)
+  @mock.patch.object(gke.GkeCluster, '_GetK8sApiClient', mock.Mock)
+  @mock.patch.object(gke.GkeCluster, 'GetOperation')
+  def testGkeClusterPostureInstanceMethods(self, mock_get_op):
+    """Tests GkeCluster posture instance methods delegate properly."""
+    mock_get_op.return_value = {
+        'privateClusterConfig': {
+            'enablePrivateEndpoint': True,
+            'enablePrivateNodes': True,
+        },
+        'masterAuthorizedNetworksConfig': {'enabled': True},
+        'networkPolicy': {'enabled': True},
+        'nodeConfig': {
+            'workloadMetadataConfig': {'mode': 'GKE_METADATA'},
+            'metadata': {'disable-legacy-endpoints': 'true'},
+        },
+        'controlPlaneEndpointsConfig': {
+            'dnsEndpointConfig': {
+                'endpoint': 'gke-1.us-central1.gke.goog',
+                'allowExternalTraffic': True,
+            }
+        },
+    }
+    cluster = gke.GkeCluster('fake-project-id', 'us-central1', 'hardened')
+    self.assertTrue(cluster.IsPrivateEndpointEnabled())
+    self.assertTrue(cluster.IsPrivateNodesEnabled())
+    self.assertTrue(cluster.IsMasterAuthorizedNetworksEnabled())
+    self.assertTrue(cluster.IsNetworkPolicyEnabled())
+    self.assertTrue(cluster.IsWorkloadIdentityEnabled())
+    self.assertTrue(cluster.IsLegacyEndpointsDisabled())
+    self.assertTrue(cluster.IsDnsExternalTrafficAllowed())
+    self.assertFalse(cluster.IsAutopilotEnabled())
+
+
+if __name__ == '__main__':
+  unittest.main()
