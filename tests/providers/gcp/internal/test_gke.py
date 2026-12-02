@@ -113,8 +113,11 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
     mock_creds.token = 'static-oauth2-token'
     mock_default.return_value = (mock_creds, 'fake-project-id')
 
-    cluster = gke.GkeCluster(
-        'fake-project-id', 'us-central1', 'dns-forced', use_dns_endpoint=True)
+    with self.assertLogs(gke.logger, level='WARNING') as log_ctx:
+      cluster = gke.GkeCluster(
+          'fake-project-id', 'us-central1', 'dns-forced', use_dns_endpoint=True)
+    self.assertTrue(
+        any('allowExternalTraffic' in msg for msg in log_ctx.output))
     cfg = cluster._api_client.configuration  # pylint: disable=protected-access
     self.assertEqual(cfg.host, 'https://gke-xyz.us-central1.gke.goog')
     self.assertEqual(cfg.api_key, {'authorization': 'static-oauth2-token'})

@@ -422,6 +422,14 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
             'Cluster {0:s} does not have a DNS endpoint configured.'.format(
                 self.name),
             __name__)
+      if not allow_external:
+        logger.warning(
+            'Cluster %s has dnsEndpointConfig.allowExternalTraffic disabled. '
+            'Connecting via DNS endpoint %s requires authorized '
+            'internal/VPC access; external user traffic will be rejected. '
+            'For read-only enumeration without network access, use Cloud '
+            'Asset Inventory.',
+            self.name, dns_endpoint)
       self._is_private_ip_connection = False
       return self._BuildDnsApiClient(dns_endpoint)
 
