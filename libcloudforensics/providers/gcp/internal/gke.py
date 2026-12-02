@@ -319,20 +319,39 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
     try:
       creds, _ = common.default(  # type: ignore [attr-defined]
           scopes=CLOUD_PLATFORM_SCOPES)
-      if not creds.valid or not creds.token:
-        creds.refresh(  # type: ignore [no-untyped-call]
-            google_auth_requests.Request())
     except (DefaultCredentialsError, RefreshError) as exception:
       raise errors.CredentialsConfigurationError(
           'Could not obtain OAuth2 token for GKE DNS endpoint {0:s}: '
           '{1!s}'.format(dns_endpoint, exception),
           __name__) from exception
 
+    def _RefreshToken(config: client.Configuration) -> None:
+      """Refreshes the OAuth2 bearer token when expired or absent.
+
+      Args:
+        config (client.Configuration): Kubernetes client configuration.
+
+      Raises:
+        CredentialsConfigurationError: If refreshing the OAuth2 token fails.
+      """
+      if not creds.valid or not creds.token:
+        try:
+          creds.refresh(  # type: ignore [no-untyped-call]
+              google_auth_requests.Request())
+        except RefreshError as exception:
+          raise errors.CredentialsConfigurationError(
+              'Could not refresh OAuth2 token for GKE DNS endpoint {0:s}: '
+              '{1!s}'.format(dns_endpoint, exception),
+              __name__) from exception
+      config.api_key['authorization'] = creds.token
+
     configuration = client.Configuration()
     configuration.host = 'https://{0:s}'.format(dns_endpoint)
     configuration.verify_ssl = True
-    configuration.api_key = {'authorization': creds.token}
+    configuration.api_key = {}
     configuration.api_key_prefix = {'authorization': 'Bearer'}
+    _RefreshToken(configuration)
+    configuration.refresh_api_key_hook = _RefreshToken
     return client.ApiClient(configuration)
 
   def _GetK8sApiClient(

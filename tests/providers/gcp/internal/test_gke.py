@@ -18,6 +18,7 @@ import typing
 import unittest
 from unittest import mock
 
+from google.auth.exceptions import RefreshError
 from googleapiclient.errors import HttpError
 import urllib3
 
@@ -109,15 +110,68 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
     }
     mock_creds = mock.MagicMock()
     mock_creds.valid = True
-    mock_creds.token = 'static-loas-token'
+    mock_creds.token = 'static-oauth2-token'
     mock_default.return_value = (mock_creds, 'fake-project-id')
 
     cluster = gke.GkeCluster(
         'fake-project-id', 'us-central1', 'dns-forced', use_dns_endpoint=True)
     cfg = cluster._api_client.configuration  # pylint: disable=protected-access
     self.assertEqual(cfg.host, 'https://gke-xyz.us-central1.gke.goog')
-    self.assertEqual(cfg.api_key, {'authorization': 'static-loas-token'})
+    self.assertEqual(cfg.api_key, {'authorization': 'static-oauth2-token'})
+    self.assertEqual(
+        cfg.get_api_key_with_prefix('authorization'),
+        'Bearer static-oauth2-token')
     mock_creds.refresh.assert_not_called()
+
+  @typing.no_type_check
+  @mock.patch.object(k8s.K8sCluster, '_AuthorizationCheck')
+  @mock.patch('libcloudforensics.providers.gcp.internal.common.default')
+  @mock.patch.object(gke.GkeCluster, 'GetOperation')
+  def testDnsEndpointRefreshesExpiredTokenViaHook(
+      self, mock_get_op, mock_default, _):
+    """Tests refresh_api_key_hook refreshes expired tokens and wraps errors."""
+    mock_get_op.return_value = {
+        'controlPlaneEndpointsConfig': {
+            'dnsEndpointConfig': {
+                'endpoint': 'gke-abc.us-central1.gke.goog',
+                'allowExternalTraffic': True,
+            }
+        },
+    }
+    tokens = iter(['initial-token', 'refreshed-token'])
+    mock_creds = mock.MagicMock()
+    mock_creds.valid = False
+    mock_creds.token = None
+
+    def _FakeRefresh(_):
+      mock_creds.valid = True
+      mock_creds.token = next(tokens)
+
+    mock_creds.refresh.side_effect = _FakeRefresh
+    mock_default.return_value = (mock_creds, 'fake-project-id')
+
+    cluster = gke.GkeCluster('fake-project-id', 'us-central1', 'private-dns')
+    cfg = cluster._api_client.configuration  # pylint: disable=protected-access
+    self.assertIsNotNone(cfg.refresh_api_key_hook)
+
+    # While still valid, hook does not trigger another refresh.
+    self.assertEqual(
+        cfg.get_api_key_with_prefix('authorization'), 'Bearer initial-token')
+    self.assertEqual(mock_creds.refresh.call_count, 1)
+
+    # Once expired, hook refreshes and updates api_key['authorization'].
+    mock_creds.valid = False
+    self.assertEqual(
+        cfg.get_api_key_with_prefix('authorization'), 'Bearer refreshed-token')
+    self.assertEqual(cfg.api_key['authorization'], 'refreshed-token')
+    self.assertEqual(mock_creds.refresh.call_count, 2)
+
+    # RefreshError during hook execution is wrapped as
+    # CredentialsConfigurationError.
+    mock_creds.valid = False
+    mock_creds.refresh.side_effect = RefreshError('token refresh failed')
+    with self.assertRaises(errors.CredentialsConfigurationError):
+      cfg.get_api_key_with_prefix('authorization')
 
   @typing.no_type_check
   @mock.patch.object(gke.GkeCluster, 'GetOperation')
