@@ -276,6 +276,59 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
           use_dns_endpoint=False)
     self.assertIn('Cloud Asset Inventory', str(ctx.exception))
 
+  @typing.no_type_check
+  @mock.patch('kubernetes.config.kube_config.KubeConfigLoader')
+  @mock.patch.object(gke.GkeCluster, 'GetOperation')
+  def testDnsOnlyClusterRejectsIpFallback(self, mock_get_op, mock_loader_cls):
+    """Tests DNS-only clusters raise a clear error instead of TLS failure."""
+    dns_host = 'gke-only.us-central1.gke.goog'
+
+    # Case 1: Explicit use_dns_endpoint=False when ipEndpointsConfig disabled.
+    mock_get_op.return_value = {
+        'endpoint': dns_host,
+        'masterAuth': {'clusterCaCertificate': 'ZmFrZS1jYQ=='},
+        'controlPlaneEndpointsConfig': {
+            'dnsEndpointConfig': {
+                'endpoint': dns_host,
+                'allowExternalTraffic': True,
+            },
+            'ipEndpointsConfig': {'enabled': False},
+        },
+    }
+    with self.assertRaises(errors.ResourceNotFoundError) as ctx:
+      gke.GkeCluster(
+          'fake-project-id', 'us-central1', 'dns-only',
+          use_dns_endpoint=False)
+    self.assertIn('IP endpoints disabled', str(ctx.exception))
+    self.assertIn('use_dns_endpoint=False', str(ctx.exception))
+
+    # Case 2: Auto (use_dns_endpoint=None) with allowExternalTraffic=False.
+    mock_get_op.return_value['controlPlaneEndpointsConfig'][
+        'dnsEndpointConfig']['allowExternalTraffic'] = False
+    with self.assertRaises(errors.ResourceNotFoundError) as ctx:
+      gke.GkeCluster('fake-project-id', 'us-central1', 'dns-only')
+    self.assertIn('IP endpoints disabled', str(ctx.exception))
+    self.assertIn('use_dns_endpoint=True', str(ctx.exception))
+
+    # Case 3: ipEndpointsConfig omits enabled (proto3 default), top-level
+    # endpoint mirrors dnsEndpointConfig.endpoint.
+    mock_get_op.return_value = {
+        'endpoint': dns_host,
+        'masterAuth': {'clusterCaCertificate': 'ZmFrZS1jYQ=='},
+        'controlPlaneEndpointsConfig': {
+            'dnsEndpointConfig': {
+                'endpoint': dns_host,
+                'allowExternalTraffic': False,
+            },
+            'ipEndpointsConfig': {},
+        },
+    }
+    with self.assertRaises(errors.ResourceNotFoundError) as ctx:
+      gke.GkeCluster('fake-project-id', 'us-central1', 'dns-only')
+    self.assertIn('IP endpoints disabled', str(ctx.exception))
+
+    mock_loader_cls.assert_not_called()
+
   def testClusterPostureHelpers(self) -> None:
     """Tests shared cluster posture functions on Standard & Autopilot dicts."""
     standard_insecure: dict[str, typing.Any] = {

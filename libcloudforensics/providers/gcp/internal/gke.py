@@ -403,7 +403,8 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
 
     Raises:
       ResourceNotFoundError: If `use_dns_endpoint` is True but the cluster
-          has no `dnsEndpointConfig.endpoint`.
+          has no `dnsEndpointConfig.endpoint`, or if IP fallback is attempted
+          on a DNS-only cluster (`ipEndpointsConfig.enabled` is False).
     """
     # Retrieve cluster information via GKE API
     get_op = self.GetOperation()
@@ -427,6 +428,33 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
     if use_dns_endpoint is None and dns_endpoint and allow_external:
       self._is_private_ip_connection = False
       return self._BuildDnsApiClient(dns_endpoint)
+
+    ip_cfg = _GetNestedValue(
+        get_op, 'controlPlaneEndpointsConfig', 'ipEndpointsConfig', default={})
+    ip_endpoints_disabled = (
+        (isinstance(ip_cfg, dict) and ip_cfg.get('enabled') is False)
+        or (bool(dns_endpoint) and get_op.get('endpoint') == dns_endpoint))
+    if ip_endpoints_disabled:
+      if use_dns_endpoint is False:
+        raise errors.ResourceNotFoundError(
+            'Cluster {0:s} has IP endpoints disabled (DNS-only control '
+            'plane). Remove use_dns_endpoint=False (or pass '
+            'use_dns_endpoint=True) to connect via the DNS endpoint, or use '
+            'Cloud Asset Inventory for read-only enumeration.'.format(
+                self.name),
+            __name__)
+      if dns_endpoint:
+        raise errors.ResourceNotFoundError(
+            'Cluster {0:s} has IP endpoints disabled (DNS-only control '
+            'plane) and external DNS traffic is disabled. Pass '
+            'use_dns_endpoint=True if you have VPC connectivity to the DNS '
+            'endpoint, or use Cloud Asset Inventory for read-only '
+            'enumeration.'.format(self.name),
+            __name__)
+      raise errors.ResourceNotFoundError(
+          'Cluster {0:s} has IP endpoints disabled and no DNS endpoint '
+          'configured.'.format(self.name),
+          __name__)
 
     if IsPrivateEndpointEnabled(get_op):
       self._is_private_ip_connection = True
