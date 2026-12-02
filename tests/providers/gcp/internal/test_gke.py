@@ -284,6 +284,85 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
     self.assertTrue(gke.IsDnsExternalTrafficAllowed(autopilot_private))
     self.assertTrue(gke.IsMasterAuthorizedNetworksEnabled(autopilot_private))
 
+  def testIsWorkloadIdentityEnabledNodePools(self) -> None:
+    """Tests Standard node pool checks and partially migrated clusters."""
+    # Cluster-level workloadPool alone without GKE_METADATA must return False.
+    cluster_level_only: dict[str, typing.Any] = {
+        'workloadIdentityConfig': {'workloadPool': 'proj.svc.id.goog'},
+        'nodeConfig': {},
+    }
+    self.assertFalse(gke.IsWorkloadIdentityEnabled(cluster_level_only))
+
+    # Partially migrated Standard cluster: top-level nodeConfig mirrors pool 0
+    # (GKE_METADATA), but pool 1 still uses GCE_METADATA -> False.
+    partially_migrated: dict[str, typing.Any] = {
+        'workloadIdentityConfig': {'workloadPool': 'proj.svc.id.goog'},
+        'nodeConfig': {'workloadMetadataConfig': {'mode': 'GKE_METADATA'}},
+        'nodePools': [
+            {'config': {'workloadMetadataConfig': {'mode': 'GKE_METADATA'}}},
+            {'config': {'workloadMetadataConfig': {'mode': 'GCE_METADATA'}}},
+        ],
+    }
+    self.assertFalse(gke.IsWorkloadIdentityEnabled(partially_migrated))
+
+    # Standard cluster with a pool missing workloadMetadataConfig -> False.
+    unset_pool_mode: dict[str, typing.Any] = {
+        'workloadIdentityConfig': {'workloadPool': 'proj.svc.id.goog'},
+        'nodePools': [
+            {'config': {'workloadMetadataConfig': {'mode': 'GKE_METADATA'}}},
+            {'config': {}},
+        ],
+    }
+    self.assertFalse(gke.IsWorkloadIdentityEnabled(unset_pool_mode))
+
+    # Standard cluster with all pools on GKE_METADATA -> True.
+    all_migrated: dict[str, typing.Any] = {
+        'workloadIdentityConfig': {'workloadPool': 'proj.svc.id.goog'},
+        'nodePools': [
+            {'config': {'workloadMetadataConfig': {'mode': 'GKE_METADATA'}}},
+            {'config': {'workloadMetadataConfig': {'mode': 'GKE_METADATA'}}},
+        ],
+    }
+    self.assertTrue(gke.IsWorkloadIdentityEnabled(all_migrated))
+
+    # Autopilot enforces GKE_METADATA even without nodeConfig or nodePools.
+    self.assertTrue(
+        gke.IsWorkloadIdentityEnabled({'autopilot': {'enabled': True}}))
+
+  def testIsLegacyEndpointsDisabledNodePools(self) -> None:
+    """Tests Standard node pool checks for disable-legacy-endpoints."""
+    # Partially migrated: nodeConfig mirrors pool 0 ('true'), pool 1 is 'false'.
+    partially_disabled: dict[str, typing.Any] = {
+        'nodeConfig': {'metadata': {'disable-legacy-endpoints': 'true'}},
+        'nodePools': [
+            {'config': {'metadata': {'disable-legacy-endpoints': 'true'}}},
+            {'config': {'metadata': {'disable-legacy-endpoints': 'false'}}},
+        ],
+    }
+    self.assertFalse(gke.IsLegacyEndpointsDisabled(partially_disabled))
+
+    # Standard cluster with a pool missing disable-legacy-endpoints -> False.
+    unset_pool: dict[str, typing.Any] = {
+        'nodePools': [
+            {'config': {'metadata': {'disable-legacy-endpoints': 'true'}}},
+            {'config': {'metadata': {}}},
+        ],
+    }
+    self.assertFalse(gke.IsLegacyEndpointsDisabled(unset_pool))
+
+    # Standard cluster with all pools disabling legacy endpoints -> True.
+    all_disabled: dict[str, typing.Any] = {
+        'nodePools': [
+            {'config': {'metadata': {'disable-legacy-endpoints': 'true'}}},
+            {'config': {'metadata': {'disable-legacy-endpoints': 'true'}}},
+        ],
+    }
+    self.assertTrue(gke.IsLegacyEndpointsDisabled(all_disabled))
+
+    # Autopilot disables legacy endpoints even without nodeConfig or nodePools.
+    self.assertTrue(
+        gke.IsLegacyEndpointsDisabled({'autopilot': {'enabled': True}}))
+
   @typing.no_type_check
   @mock.patch.object(k8s.K8sCluster, '_AuthorizationCheck', mock.Mock)
   @mock.patch.object(gke.GkeCluster, '_GetK8sApiClient', mock.Mock)

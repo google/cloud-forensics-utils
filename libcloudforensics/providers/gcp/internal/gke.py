@@ -50,7 +50,7 @@ def _GetNestedValue(
         missing. Defaults to None.
 
   Returns:
-    Any: The value at the end of the key path, or ``default`` if absent.
+    Any: The value at the end of the key path, or `default` if absent.
 
   Raises:
     KeyError: If an intermediate object along the key path is not a dict.
@@ -72,8 +72,8 @@ def IsAutopilotEnabled(cluster_data: Dict[str, Any]) -> bool:
 
   Args:
     cluster_data (Dict[str, Any]): GKE cluster resource dictionary (from
-        ``GkeCluster.GetOperation()`` or CAI
-        ``container.googleapis.com/Cluster`` ``resource.data``).
+        `GkeCluster.GetOperation()` or CAI
+        `container.googleapis.com/Cluster` `resource.data`).
 
   Returns:
     bool: True if Autopilot is enabled, False otherwise.
@@ -83,32 +83,63 @@ def IsAutopilotEnabled(cluster_data: Dict[str, Any]) -> bool:
 
 
 def IsWorkloadIdentityEnabled(cluster_data: Dict[str, Any]) -> bool:
-  """Returns whether GKE Workload Identity is enabled on the cluster.
+  """Returns whether GKE Workload Identity is enforced across all nodes.
+
+  Returns True for Autopilot clusters (which enforce `GKE_METADATA` and omit
+  `nodeConfig`). For Standard clusters, checks that every pool in `nodePools`
+  sets `config.workloadMetadataConfig.mode == 'GKE_METADATA'` so partially
+  migrated clusters (where `workloadIdentityConfig.workloadPool` is set or only
+  the first pool is migrated) return False. Falls back to the deprecated
+  top-level `nodeConfig` field only when `nodePools` is absent or empty.
 
   Args:
     cluster_data (Dict[str, Any]): GKE cluster resource dictionary.
 
   Returns:
-    bool: True if Workload Identity is enabled, False otherwise.
-  """
-  node_mode = _GetNestedValue(
-      cluster_data, 'nodeConfig', 'workloadMetadataConfig', 'mode')
-  workload_pool = _GetNestedValue(
-      cluster_data, 'workloadIdentityConfig', 'workloadPool')
-  return bool(node_mode == 'GKE_METADATA' or workload_pool)
-
-
-def IsLegacyEndpointsDisabled(cluster_data: Dict[str, Any]) -> bool:
-  """Returns whether legacy metadata endpoints are disabled on the cluster.
-
-  Args:
-    cluster_data (Dict[str, Any]): GKE cluster resource dictionary.
-
-  Returns:
-    bool: True if legacy endpoints are disabled, False otherwise.
+    bool: True if `GKE_METADATA` is enabled across all node pools (or on
+        Autopilot), False otherwise.
   """
   if IsAutopilotEnabled(cluster_data):
     return True
+  node_pools = cluster_data.get('nodePools')
+  if isinstance(node_pools, list) and node_pools:
+    return all(
+        isinstance(pool, dict)
+        and _GetNestedValue(
+            pool, 'config', 'workloadMetadataConfig', 'mode')
+        == 'GKE_METADATA'
+        for pool in node_pools)
+  return bool(
+      _GetNestedValue(
+          cluster_data, 'nodeConfig', 'workloadMetadataConfig', 'mode')
+      == 'GKE_METADATA')
+
+
+def IsLegacyEndpointsDisabled(cluster_data: Dict[str, Any]) -> bool:
+  """Returns whether legacy metadata endpoints are disabled across all nodes.
+
+  Returns True for Autopilot clusters (which disable legacy endpoints and omit
+  `nodeConfig`). For Standard clusters, checks that every pool in `nodePools`
+  sets `config.metadata['disable-legacy-endpoints'] == 'true'`. Falls back to
+  the deprecated top-level `nodeConfig` field only when `nodePools` is absent
+  or empty.
+
+  Args:
+    cluster_data (Dict[str, Any]): GKE cluster resource dictionary.
+
+  Returns:
+    bool: True if legacy endpoints are disabled across all node pools (or on
+        Autopilot), False otherwise.
+  """
+  if IsAutopilotEnabled(cluster_data):
+    return True
+  node_pools = cluster_data.get('nodePools')
+  if isinstance(node_pools, list) and node_pools:
+    return all(
+        isinstance(pool, dict)
+        and _GetNestedValue(
+            pool, 'config', 'metadata', 'disable-legacy-endpoints') == 'true'
+        for pool in node_pools)
   return bool(
       _GetNestedValue(
           cluster_data, 'nodeConfig', 'metadata',
@@ -118,8 +149,8 @@ def IsLegacyEndpointsDisabled(cluster_data: Dict[str, Any]) -> bool:
 def IsNetworkPolicyEnabled(cluster_data: Dict[str, Any]) -> bool:
   """Returns whether network policy enforcement is enabled on the cluster.
 
-  Checks both legacy ``networkPolicy.enabled`` and GKE Dataplane V2
-  (``networkConfig.datapathProvider == 'ADVANCED_DATAPATH'``).
+  Checks both legacy `networkPolicy.enabled` and GKE Dataplane V2
+  (`networkConfig.datapathProvider == 'ADVANCED_DATAPATH'`).
 
   Args:
     cluster_data (Dict[str, Any]): GKE cluster resource dictionary.
@@ -256,7 +287,7 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
       use_dns_endpoint (Optional[bool]): Optional. If True, force connecting
           via the cluster's GKE DNS endpoint. If False, force connecting via
           the IP endpoint. If None (default), automatically prefer the DNS
-          endpoint when ``allowExternalTraffic`` is enabled.
+          endpoint when `allowExternalTraffic` is enabled.
 
     Raises:
       OperationFailedError: If connecting to a private-endpoint-only cluster
@@ -302,12 +333,12 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
     """Builds a Kubernetes API client targeting a GKE DNS endpoint.
 
     Uses Google public PKI (standard TLS verification, without overriding
-    ``ssl_ca_cert`` with ``clusterCaCertificate``) and OAuth2 Bearer tokens
-    obtained via ``common.default``.
+    `ssl_ca_cert` with `clusterCaCertificate`) and OAuth2 Bearer tokens
+    obtained via `common.default`.
 
     Args:
       dns_endpoint (str): The GKE DNS control plane hostname
-          (e.g. ``gke-xxx.us-central1.gke.goog``).
+          (e.g. `gke-xxx.us-central1.gke.goog`).
 
     Returns:
       client.ApiClient: An authenticated Kubernetes API client.
@@ -358,10 +389,10 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
       self, use_dns_endpoint: Optional[bool] = None) -> client.ApiClient:
     """Builds an authenticated Kubernetes API client.
 
-    Prefers the GKE DNS endpoint when ``use_dns_endpoint`` is True or when
-    ``use_dns_endpoint`` is None and ``dnsEndpointConfig.allowExternalTraffic``
+    Prefers the GKE DNS endpoint when `use_dns_endpoint` is True or when
+    `use_dns_endpoint` is None and `dnsEndpointConfig.allowExternalTraffic`
     is enabled. Otherwise falls back to building a kubeconfig targeting the
-    cluster IP ``endpoint`` with ``masterAuth.clusterCaCertificate``.
+    cluster IP `endpoint` with `masterAuth.clusterCaCertificate`.
 
     Args:
       use_dns_endpoint (Optional[bool]): Optional override for DNS endpoint
@@ -371,8 +402,8 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
       client.ApiClient: An authenticated Kubernetes API client.
 
     Raises:
-      ResourceNotFoundError: If ``use_dns_endpoint`` is True but the cluster
-          has no ``dnsEndpointConfig.endpoint``.
+      ResourceNotFoundError: If `use_dns_endpoint` is True but the cluster
+          has no `dnsEndpointConfig.endpoint`.
     """
     # Retrieve cluster information via GKE API
     get_op = self.GetOperation()
