@@ -428,14 +428,23 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
       self._is_private_ip_connection = False
       return self._BuildDnsApiClient(dns_endpoint)
 
-    if IsPrivateEndpointEnabled(get_op) and not allow_external:
+    if IsPrivateEndpointEnabled(get_op):
       self._is_private_ip_connection = True
-      logger.warning(
-          'Cluster %s uses a private control-plane endpoint without external '
-          'DNS traffic enabled. Direct Kubernetes API access requires VPC '
-          'connectivity; for read-only enumeration without VPC access, use '
-          'Cloud Asset Inventory.',
-          self.name)
+      if dns_endpoint and allow_external:
+        logger.warning(
+            'Cluster %s uses a private control-plane IP endpoint, and '
+            'use_dns_endpoint=False bypassed its external DNS endpoint. '
+            'Direct IP access requires VPC connectivity; remove '
+            'use_dns_endpoint=False to connect via DNS, or use Cloud Asset '
+            'Inventory for read-only enumeration.',
+            self.name)
+      else:
+        logger.warning(
+            'Cluster %s uses a private control-plane endpoint without external '
+            'DNS traffic enabled. Direct Kubernetes API access requires VPC '
+            'connectivity; for read-only enumeration without VPC access, use '
+            'Cloud Asset Inventory.',
+            self.name)
     else:
       self._is_private_ip_connection = False
 

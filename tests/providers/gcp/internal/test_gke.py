@@ -241,6 +241,41 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
       gke.GkeCluster('fake-project-id', 'us-central1', 'priv-cluster')
     self.assertIn('Cloud Asset Inventory', str(ctx.exception))
 
+  @typing.no_type_check
+  @mock.patch.object(k8s.K8sCluster, '_AuthorizationCheck')
+  @mock.patch('kubernetes.config.kube_config.KubeConfigLoader')
+  @mock.patch.object(gke.GkeCluster, 'GetOperation')
+  def testPrivateEndpointForceIpWhenExternalDnsAllowed(
+      self, mock_get_op, mock_loader_cls, mock_auth_check):
+    """Tests use_dns_endpoint=False warns and wraps errors on private IP."""
+    mock_get_op.return_value = {
+        'endpoint': '10.128.0.2',
+        'masterAuth': {'clusterCaCertificate': 'ZmFrZS1jYQ=='},
+        'privateClusterConfig': {'enablePrivateEndpoint': True},
+        'controlPlaneEndpointsConfig': {
+            'dnsEndpointConfig': {
+                'endpoint': 'gke-priv.us-central1.gke.goog',
+                'allowExternalTraffic': True,
+            }
+        },
+    }
+
+    with self.assertLogs(gke.logger, level='WARNING') as log_ctx:
+      gke.GkeCluster(
+          'fake-project-id', 'us-central1', 'priv-cluster',
+          use_dns_endpoint=False)
+    self.assertTrue(
+        any('use_dns_endpoint=False' in msg for msg in log_ctx.output))
+    mock_loader_cls.assert_called_once()
+
+    mock_auth_check.side_effect = urllib3.exceptions.MaxRetryError(
+        pool=None, url='https://10.128.0.2', reason=TimeoutError('timed out'))
+    with self.assertRaises(errors.OperationFailedError) as ctx:
+      gke.GkeCluster(
+          'fake-project-id', 'us-central1', 'priv-cluster',
+          use_dns_endpoint=False)
+    self.assertIn('Cloud Asset Inventory', str(ctx.exception))
+
   def testClusterPostureHelpers(self) -> None:
     """Tests shared cluster posture functions on Standard & Autopilot dicts."""
     standard_insecure: dict[str, typing.Any] = {
