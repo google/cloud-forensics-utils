@@ -18,6 +18,7 @@ import typing
 import unittest
 from unittest import mock
 
+from google.auth.exceptions import DefaultCredentialsError
 from google.auth.exceptions import RefreshError
 from googleapiclient.errors import HttpError
 import urllib3
@@ -177,6 +178,37 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
       cfg.get_api_key_with_prefix('authorization')
 
   @typing.no_type_check
+  @mock.patch('libcloudforensics.providers.gcp.internal.common.default')
+  @mock.patch.object(gke.GkeCluster, 'GetOperation')
+  def testDnsEndpointCredentialErrorsRaise(self, mock_get_op, mock_default):
+    """Tests _BuildDnsApiClient wraps DefaultCredentialsError & RefreshError."""
+    mock_get_op.return_value = {
+        'controlPlaneEndpointsConfig': {
+            'dnsEndpointConfig': {
+                'endpoint': 'gke-abc.us-central1.gke.goog',
+                'allowExternalTraffic': True,
+            }
+        },
+    }
+
+    mock_default.side_effect = DefaultCredentialsError('no adc')
+    with self.assertRaises(errors.CredentialsConfigurationError):
+      gke.GkeCluster('fake-project-id', 'us-central1', 'dns-cluster')
+
+    mock_default.side_effect = RefreshError('adc refresh error')
+    with self.assertRaises(errors.CredentialsConfigurationError):
+      gke.GkeCluster('fake-project-id', 'us-central1', 'dns-cluster')
+
+    mock_creds = mock.MagicMock()
+    mock_creds.valid = False
+    mock_creds.token = None
+    mock_creds.refresh.side_effect = RefreshError('initial refresh failed')
+    mock_default.side_effect = None
+    mock_default.return_value = (mock_creds, 'fake-project-id')
+    with self.assertRaises(errors.CredentialsConfigurationError):
+      gke.GkeCluster('fake-project-id', 'us-central1', 'dns-cluster')
+
+  @typing.no_type_check
   @mock.patch.object(gke.GkeCluster, 'GetOperation')
   def testForceDnsEndpointWithoutConfigRaises(self, mock_get_op):
     """Tests use_dns_endpoint=True raises when cluster has no DNS endpoint."""
@@ -190,8 +222,8 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
   @mock.patch('kubernetes.config.kube_config.KubeConfigLoader')
   @mock.patch.object(gke.GkeCluster, 'GetOperation')
   def testIpEndpointFallbackWhenExternalDnsDisabled(
-      self, mock_get_op, mock_loader_cls, _):
-    """Tests IP kubeconfig fallback when allowExternalTraffic is False."""
+      self, mock_get_op, mock_loader_cls, mock_auth_check):
+    """Tests IP fallback on public clusters and unwrapped MaxRetryError."""
     mock_get_op.return_value = {
         'endpoint': '35.192.0.10',
         'masterAuth': {'clusterCaCertificate': 'ZmFrZS1jYQ=='},
@@ -203,13 +235,56 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
         },
     }
 
-    gke.GkeCluster('fake-project-id', 'us-central1', 'public-ip-cluster')
+    cluster = gke.GkeCluster(
+        'fake-project-id', 'us-central1', 'public-ip-cluster')
     loader_arg = mock_loader_cls.call_args[0][0]
     self.assertEqual(
         loader_arg['clusters'][0]['cluster']['server'], 'https://35.192.0.10')
     self.assertEqual(
         loader_arg['clusters'][0]['cluster']['certificate-authority-data'],
         'ZmFrZS1jYQ==')
+    mock_auth_check.assert_called_once_with()
+    self.assertIsNone(
+        cluster._api_client.configuration.retries)  # pylint: disable=protected-access
+
+    # Non-private IP MaxRetryError propagates unwrapped.
+    mock_auth_check.side_effect = urllib3.exceptions.MaxRetryError(
+        pool=None, url='https://35.192.0.10', reason=TimeoutError('timed out'))
+    with self.assertRaises(urllib3.exceptions.MaxRetryError):
+      gke.GkeCluster('fake-project-id', 'us-central1', 'public-ip-cluster')
+
+  @typing.no_type_check
+  @mock.patch.object(k8s.K8sCluster, '_AuthorizationCheck')
+  @mock.patch('kubernetes.config.kube_config.KubeConfigLoader')
+  @mock.patch.object(gke.GkeCluster, 'GetOperation')
+  def testPublicEndpointForceIpWhenExternalDnsAllowed(
+      self, mock_get_op, mock_loader_cls, mock_auth_check):
+    """Tests use_dns_endpoint=False forces IP fallback on a public cluster."""
+    mock_get_op.return_value = {
+        'endpoint': '35.192.0.10',
+        'masterAuth': {'clusterCaCertificate': 'ZmFrZS1jYQ=='},
+        'controlPlaneEndpointsConfig': {
+            'dnsEndpointConfig': {
+                'endpoint': 'gke-pub.us-central1.gke.goog',
+                'allowExternalTraffic': True,
+            },
+            'ipEndpointsConfig': {
+                'enabled': True,
+                'enablePublicEndpoint': True,
+            },
+        },
+    }
+
+    with self.assertNoLogs(gke.logger, level='WARNING'):
+      cluster = gke.GkeCluster(
+          'fake-project-id', 'us-central1', 'public-cluster',
+          use_dns_endpoint=False)
+    loader_arg = mock_loader_cls.call_args[0][0]
+    self.assertEqual(
+        loader_arg['clusters'][0]['cluster']['server'], 'https://35.192.0.10')
+    mock_auth_check.assert_called_once_with()
+    self.assertIsNone(
+        cluster._api_client.configuration.retries)  # pylint: disable=protected-access
 
   @typing.no_type_check
   @mock.patch.object(k8s.K8sCluster, '_AuthorizationCheck')
@@ -363,6 +438,16 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
       gke.GkeCluster('fake-project-id', 'us-central1', 'dns-only')
     self.assertIn('IP endpoints disabled', str(ctx.exception))
 
+    # Case 4: IP endpoints disabled and no DNS endpoint configured.
+    mock_get_op.return_value = {
+        'controlPlaneEndpointsConfig': {
+            'ipEndpointsConfig': {'enabled': False},
+        },
+    }
+    with self.assertRaises(errors.ResourceNotFoundError) as ctx:
+      gke.GkeCluster('fake-project-id', 'us-central1', 'no-endpoints')
+    self.assertIn('no DNS endpoint configured', str(ctx.exception))
+
     mock_loader_cls.assert_not_called()
 
   def testClusterPostureHelpers(self) -> None:
@@ -408,6 +493,23 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
     self.assertTrue(gke.IsDnsExternalTrafficAllowed(autopilot_private))
     self.assertTrue(gke.IsMasterAuthorizedNetworksEnabled(autopilot_private))
 
+    # ipEndpointsConfig variants where IsPrivateEndpointEnabled must be False.
+    self.assertFalse(
+        gke.IsPrivateEndpointEnabled({
+            'controlPlaneEndpointsConfig': {
+                'ipEndpointsConfig': {
+                    'enabled': True,
+                    'enablePublicEndpoint': True,
+                }
+            }
+        }))
+    self.assertFalse(
+        gke.IsPrivateEndpointEnabled({
+            'controlPlaneEndpointsConfig': {
+                'ipEndpointsConfig': {'enabled': False},
+            }
+        }))
+
   def testIsWorkloadIdentityEnabledNodePools(self) -> None:
     """Tests Standard node pool checks and partially migrated clusters."""
     # Cluster-level workloadPool alone without GKE_METADATA must return False.
@@ -416,6 +518,13 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
         'nodeConfig': {},
     }
     self.assertFalse(gke.IsWorkloadIdentityEnabled(cluster_level_only))
+
+    # Cluster-level workloadPool with explicit GCE_METADATA -> False.
+    gce_metadata_only: typing.Dict[str, typing.Any] = {
+        'workloadIdentityConfig': {'workloadPool': 'proj.svc.id.goog'},
+        'nodeConfig': {'workloadMetadataConfig': {'mode': 'GCE_METADATA'}},
+    }
+    self.assertFalse(gke.IsWorkloadIdentityEnabled(gce_metadata_only))
 
     # Partially migrated Standard cluster: top-level nodeConfig mirrors pool 0
     # (GKE_METADATA), but pool 1 still uses GCE_METADATA -> False.

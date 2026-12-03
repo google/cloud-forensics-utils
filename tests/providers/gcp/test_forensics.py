@@ -183,3 +183,25 @@ class GCPForensicsTest(unittest.TestCase):
         gcs_output_folder=f'gs://{dest_bucket_name}/{"/path/to/directory/"}',
         image_format='qcow2',
         output_name=mock_disk_obj.name)
+
+  @mock.patch('libcloudforensics.providers.gcp.internal.gke.GkeCluster')
+  def testQuarantineGKEWorkloadForwardsUseDnsEndpoint(
+      self, mock_gke_cluster: mock.MagicMock) -> None:
+    """Tests QuarantineGKEWorkload forwards use_dns_endpoint to GkeCluster."""
+    mock_gke_cluster.return_value.FindWorkload.return_value = None
+
+    # Default (omitted) forwards use_dns_endpoint=None.
+    with self.assertRaises(errors.ResourceNotFoundError):
+      forensics.QuarantineGKEWorkload(
+          'fake-project', 'us-central1', 'fake-cluster', 'default', 'web')
+    mock_gke_cluster.assert_called_once_with(
+        'fake-project', 'us-central1', 'fake-cluster', use_dns_endpoint=None)
+
+    for value in (None, True, False):
+      mock_gke_cluster.reset_mock()
+      with self.assertRaises(errors.ResourceNotFoundError):
+        forensics.QuarantineGKEWorkload(
+            'fake-project', 'us-central1', 'fake-cluster', 'default', 'web',
+            use_dns_endpoint=value)
+      mock_gke_cluster.assert_called_once_with(
+          'fake-project', 'us-central1', 'fake-cluster', use_dns_endpoint=value)
