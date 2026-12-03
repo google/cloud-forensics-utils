@@ -24,7 +24,7 @@ import time
 from typing import TYPE_CHECKING, Dict, List, Optional, Any
 import netaddr
 
-from google.auth import default
+from google.auth import default as default  # pylint: disable=useless-import-alias
 from google.auth.exceptions import DefaultCredentialsError
 from google.auth.exceptions import RefreshError
 from googleapiclient.discovery import build
