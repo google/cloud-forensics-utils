@@ -76,7 +76,7 @@ def IsAutopilotEnabled(cluster_data: Dict[str, Any]) -> bool:
 
   Args:
     cluster_data (Dict[str, Any]): GKE cluster resource dictionary (from
-        `GkeCluster.GetOperation()` or CAI
+        `GkeCluster.GetOperation()` or Cloud Asset Inventory (CAI)
         `container.googleapis.com/Cluster` `resource.data`).
 
   Returns:
@@ -194,22 +194,38 @@ def IsPrivateEndpointEnabled(cluster_data: Dict[str, Any]) -> bool:
 
 
 def IsPrivateNodesEnabled(cluster_data: Dict[str, Any]) -> bool:
-  """Returns whether the cluster uses private worker nodes.
+  """Returns whether private worker nodes are enabled across all node pools.
+
+  Uses `privateClusterConfig.enablePrivateNodes` or
+  `networkConfig.defaultEnablePrivateNodes` as the cluster default. When
+  `nodePools` is present and non-empty, each pool's
+  `networkConfig.enablePrivateNodes` overrides the cluster default so clusters
+  with any public node pool return False.
 
   Args:
     cluster_data (Dict[str, Any]): GKE cluster resource dictionary.
 
   Returns:
-    bool: True if private nodes are enabled, False otherwise.
+    bool: True if private nodes are enabled for all node pools (or by cluster
+        default when `nodePools` is absent/empty), False otherwise.
   """
-  if _GetNestedValue(
-      cluster_data, 'privateClusterConfig', 'enablePrivateNodes',
-      default=False):
-    return True
-  return bool(
+  cluster_default = bool(
       _GetNestedValue(
+          cluster_data, 'privateClusterConfig', 'enablePrivateNodes',
+          default=False)
+      or _GetNestedValue(
           cluster_data, 'networkConfig', 'defaultEnablePrivateNodes',
           default=False))
+  node_pools = cluster_data.get('nodePools')
+  if isinstance(node_pools, list) and node_pools:
+    return all(
+        isinstance(pool, dict)
+        and bool(
+            _GetNestedValue(
+                pool, 'networkConfig', 'enablePrivateNodes',
+                default=cluster_default))
+        for pool in node_pools)
+  return cluster_default
 
 
 def IsDnsExternalTrafficAllowed(cluster_data: Dict[str, Any]) -> bool:
@@ -301,12 +317,8 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
     self.project_id = project_id
     self.location = location
     self.cluster_id = cluster_id
-    self._use_dns_endpoint = use_dns_endpoint
     self._is_private_ip_connection = False
-    if use_dns_endpoint is None:
-      api_client = self._GetK8sApiClient()
-    else:
-      api_client = self._GetK8sApiClient(use_dns_endpoint=use_dns_endpoint)
+    api_client = self._GetK8sApiClient(use_dns_endpoint=use_dns_endpoint)
     try:
       if self._is_private_ip_connection:
         cluster.K8sCluster.__init__(
@@ -315,8 +327,9 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
             auth_check_timeout=PRIVATE_ENDPOINT_AUTH_TIMEOUT)
       else:
         cluster.K8sCluster.__init__(self, api_client)
-    except (urllib3.exceptions.MaxRetryError,
-            urllib3.exceptions.HTTPError,
+    except (urllib3.exceptions.TimeoutError,
+            urllib3.exceptions.MaxRetryError,
+            urllib3.exceptions.ProtocolError,
             OSError) as exception:
       if self._is_private_ip_connection:
         raise errors.OperationFailedError(
@@ -359,7 +372,7 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
           or refreshed.
     """
     try:
-      creds, _ = common.default(  # type: ignore [attr-defined]
+      creds, _ = common.default(  # type: ignore [no-untyped-call]
           scopes=CLOUD_PLATFORM_SCOPES)
     except (DefaultCredentialsError, RefreshError) as exception:
       raise errors.CredentialsConfigurationError(
@@ -390,6 +403,8 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
     configuration = client.Configuration()
     configuration.host = 'https://{0:s}'.format(dns_endpoint)
     configuration.verify_ssl = True
+    # 'authorization' is the bearer key on kubernetes <36.0.0 (repo requires
+    # ^27.2.0) and a backward-compat alias on >=36.0.2 (avoid 36.0.0/36.0.1).
     configuration.api_key = {}
     configuration.api_key_prefix = {'authorization': 'Bearer'}
     _RefreshToken(configuration)

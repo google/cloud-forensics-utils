@@ -249,6 +249,11 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
       gke.GkeCluster('fake-project-id', 'us-central1', 'priv-cluster')
     self.assertIn('Cloud Asset Inventory', str(ctx.exception))
 
+    # Case 3: Non-network urllib3 HTTPError is NOT mislabeled as VPC failure
+    mock_auth_check.side_effect = urllib3.exceptions.DecodeError('bad gzip')
+    with self.assertRaises(urllib3.exceptions.DecodeError):
+      gke.GkeCluster('fake-project-id', 'us-central1', 'priv-cluster')
+
   @typing.no_type_check
   @mock.patch('kubernetes.client.AuthorizationV1Api')
   @mock.patch('kubernetes.config.kube_config.KubeConfigLoader')
@@ -362,7 +367,7 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
 
   def testClusterPostureHelpers(self) -> None:
     """Tests shared cluster posture functions on Standard & Autopilot dicts."""
-    standard_insecure: dict[str, typing.Any] = {
+    standard_insecure: typing.Dict[str, typing.Any] = {
         'endpoint': '35.1.2.3',
         'nodeConfig': {},
     }
@@ -375,7 +380,7 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
     self.assertFalse(gke.IsDnsExternalTrafficAllowed(standard_insecure))
     self.assertFalse(gke.IsMasterAuthorizedNetworksEnabled(standard_insecure))
 
-    autopilot_private: dict[str, typing.Any] = {
+    autopilot_private: typing.Dict[str, typing.Any] = {
         'autopilot': {'enabled': True},
         'workloadIdentityConfig': {'workloadPool': 'proj.svc.id.goog'},
         'networkConfig': {
@@ -406,7 +411,7 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
   def testIsWorkloadIdentityEnabledNodePools(self) -> None:
     """Tests Standard node pool checks and partially migrated clusters."""
     # Cluster-level workloadPool alone without GKE_METADATA must return False.
-    cluster_level_only: dict[str, typing.Any] = {
+    cluster_level_only: typing.Dict[str, typing.Any] = {
         'workloadIdentityConfig': {'workloadPool': 'proj.svc.id.goog'},
         'nodeConfig': {},
     }
@@ -414,7 +419,7 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
 
     # Partially migrated Standard cluster: top-level nodeConfig mirrors pool 0
     # (GKE_METADATA), but pool 1 still uses GCE_METADATA -> False.
-    partially_migrated: dict[str, typing.Any] = {
+    partially_migrated: typing.Dict[str, typing.Any] = {
         'workloadIdentityConfig': {'workloadPool': 'proj.svc.id.goog'},
         'nodeConfig': {'workloadMetadataConfig': {'mode': 'GKE_METADATA'}},
         'nodePools': [
@@ -425,7 +430,7 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
     self.assertFalse(gke.IsWorkloadIdentityEnabled(partially_migrated))
 
     # Standard cluster with a pool missing workloadMetadataConfig -> False.
-    unset_pool_mode: dict[str, typing.Any] = {
+    unset_pool_mode: typing.Dict[str, typing.Any] = {
         'workloadIdentityConfig': {'workloadPool': 'proj.svc.id.goog'},
         'nodePools': [
             {'config': {'workloadMetadataConfig': {'mode': 'GKE_METADATA'}}},
@@ -435,7 +440,7 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
     self.assertFalse(gke.IsWorkloadIdentityEnabled(unset_pool_mode))
 
     # Standard cluster with all pools on GKE_METADATA -> True.
-    all_migrated: dict[str, typing.Any] = {
+    all_migrated: typing.Dict[str, typing.Any] = {
         'workloadIdentityConfig': {'workloadPool': 'proj.svc.id.goog'},
         'nodePools': [
             {'config': {'workloadMetadataConfig': {'mode': 'GKE_METADATA'}}},
@@ -451,7 +456,7 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
   def testIsLegacyEndpointsDisabledNodePools(self) -> None:
     """Tests Standard node pool checks for disable-legacy-endpoints."""
     # Partially migrated: nodeConfig mirrors pool 0 ('true'), pool 1 is 'false'.
-    partially_disabled: dict[str, typing.Any] = {
+    partially_disabled: typing.Dict[str, typing.Any] = {
         'nodeConfig': {'metadata': {'disable-legacy-endpoints': 'true'}},
         'nodePools': [
             {'config': {'metadata': {'disable-legacy-endpoints': 'true'}}},
@@ -461,7 +466,7 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
     self.assertFalse(gke.IsLegacyEndpointsDisabled(partially_disabled))
 
     # Standard cluster with a pool missing disable-legacy-endpoints -> False.
-    unset_pool: dict[str, typing.Any] = {
+    unset_pool: typing.Dict[str, typing.Any] = {
         'nodePools': [
             {'config': {'metadata': {'disable-legacy-endpoints': 'true'}}},
             {'config': {'metadata': {}}},
@@ -470,7 +475,7 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
     self.assertFalse(gke.IsLegacyEndpointsDisabled(unset_pool))
 
     # Standard cluster with all pools disabling legacy endpoints -> True.
-    all_disabled: dict[str, typing.Any] = {
+    all_disabled: typing.Dict[str, typing.Any] = {
         'nodePools': [
             {'config': {'metadata': {'disable-legacy-endpoints': 'true'}}},
             {'config': {'metadata': {'disable-legacy-endpoints': 'true'}}},
@@ -481,6 +486,38 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
     # Autopilot disables legacy endpoints even without nodeConfig or nodePools.
     self.assertTrue(
         gke.IsLegacyEndpointsDisabled({'autopilot': {'enabled': True}}))
+
+  def testIsPrivateNodesEnabledNodePools(self) -> None:
+    """Tests per-pool enablePrivateNodes overrides against cluster defaults."""
+    # Cluster default True, but pool 1 overrides enablePrivateNodes=False.
+    overridden_public: typing.Dict[str, typing.Any] = {
+        'networkConfig': {'defaultEnablePrivateNodes': True},
+        'nodePools': [
+            {'networkConfig': {}},
+            {'networkConfig': {'enablePrivateNodes': False}},
+        ],
+    }
+    self.assertFalse(gke.IsPrivateNodesEnabled(overridden_public))
+
+    # Cluster default True, pool 0 inherits default, pool 1 sets True.
+    inherited_private: typing.Dict[str, typing.Any] = {
+        'networkConfig': {'defaultEnablePrivateNodes': True},
+        'nodePools': [
+            {'networkConfig': {}},
+            {'networkConfig': {'enablePrivateNodes': True}},
+        ],
+    }
+    self.assertTrue(gke.IsPrivateNodesEnabled(inherited_private))
+
+    # Cluster default False, all pools explicitly set enablePrivateNodes=True.
+    explicit_all_private: typing.Dict[str, typing.Any] = {
+        'networkConfig': {'defaultEnablePrivateNodes': False},
+        'nodePools': [
+            {'networkConfig': {'enablePrivateNodes': True}},
+            {'networkConfig': {'enablePrivateNodes': True}},
+        ],
+    }
+    self.assertTrue(gke.IsPrivateNodesEnabled(explicit_all_private))
 
   @typing.no_type_check
   @mock.patch.object(k8s.K8sCluster, '_AuthorizationCheck')
