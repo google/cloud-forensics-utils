@@ -37,6 +37,9 @@ logging_utils.SetUpLogger(__name__)
 logger = logging_utils.GetLogger(__name__)
 
 CLOUD_PLATFORM_SCOPES = ['https://www.googleapis.com/auth/cloud-platform']
+# (connect, read) timeout in seconds for the initial auth check on private IP
+# endpoints so unreachable RFC 1918 control planes fail fast outside the VPC.
+PRIVATE_ENDPOINT_AUTH_TIMEOUT = (10, 30)
 
 
 def _GetNestedValue(
@@ -305,7 +308,13 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
     else:
       api_client = self._GetK8sApiClient(use_dns_endpoint=use_dns_endpoint)
     try:
-      cluster.K8sCluster.__init__(self, api_client)
+      if self._is_private_ip_connection:
+        cluster.K8sCluster.__init__(
+            self,
+            api_client,
+            auth_check_timeout=PRIVATE_ENDPOINT_AUTH_TIMEOUT)
+      else:
+        cluster.K8sCluster.__init__(self, api_client)
     except (urllib3.exceptions.MaxRetryError,
             urllib3.exceptions.HTTPError,
             OSError) as exception:
@@ -521,6 +530,11 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
         }]
     })
     loader.load_and_set(kubeconfig)
+    if self._is_private_ip_connection:
+      # Keep default total retries for established connections, but disable
+      # connect retries so blackholed RFC 1918 control planes fail after one
+      # connect timeout instead of 4x.
+      kubeconfig.retries = urllib3.Retry(total=3, connect=0)
     return client.ApiClient(kubeconfig)
 
   def GetOperation(self) -> Dict[str, Any]:

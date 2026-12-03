@@ -232,10 +232,15 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
 
     # Case 1: Bastion/VPC connectivity works -> succeeds with warning logged
     with self.assertLogs(gke.logger, level='WARNING') as log_ctx:
-      gke.GkeCluster('fake-project-id', 'us-central1', 'priv-cluster')
+      cluster = gke.GkeCluster('fake-project-id', 'us-central1', 'priv-cluster')
     self.assertTrue(
         any('Cloud Asset Inventory' in msg for msg in log_ctx.output))
     mock_loader_cls.assert_called_once()
+    mock_auth_check.assert_called_once_with(
+        request_timeout=gke.PRIVATE_ENDPOINT_AUTH_TIMEOUT)
+    cfg = cluster._api_client.configuration  # pylint: disable=protected-access
+    self.assertEqual(cfg.retries.connect, 0)
+    self.assertEqual(cfg.retries.total, 3)
 
     # Case 2: Unreachable outside VPC -> wraps MaxRetryError with CAI guidance
     mock_auth_check.side_effect = urllib3.exceptions.MaxRetryError(
@@ -243,6 +248,29 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
     with self.assertRaises(errors.OperationFailedError) as ctx:
       gke.GkeCluster('fake-project-id', 'us-central1', 'priv-cluster')
     self.assertIn('Cloud Asset Inventory', str(ctx.exception))
+
+  @typing.no_type_check
+  @mock.patch('kubernetes.client.AuthorizationV1Api')
+  @mock.patch('kubernetes.config.kube_config.KubeConfigLoader')
+  @mock.patch.object(gke.GkeCluster, 'GetOperation')
+  def testPrivateEndpointAuthCheckForwardsRequestTimeout(
+      self, mock_get_op, _, mock_auth_api_cls):
+    """Tests private-IP auth check forwards _request_timeout to k8s client."""
+    mock_get_op.return_value = {
+        'endpoint': '10.128.0.2',
+        'masterAuth': {'clusterCaCertificate': 'ZmFrZS1jYQ=='},
+        'privateClusterConfig': {'enablePrivateEndpoint': True},
+    }
+    mock_auth_api = mock_auth_api_cls.return_value
+    mock_auth_api.create_self_subject_access_review.return_value.status.allowed = True  # pylint: disable=line-too-long
+
+    with self.assertLogs(gke.logger, level='WARNING'):
+      gke.GkeCluster('fake-project-id', 'us-central1', 'priv-cluster')
+
+    _, call_kwargs = (
+        mock_auth_api.create_self_subject_access_review.call_args)
+    self.assertEqual(
+        call_kwargs['_request_timeout'], gke.PRIVATE_ENDPOINT_AUTH_TIMEOUT)
 
   @typing.no_type_check
   @mock.patch.object(k8s.K8sCluster, '_AuthorizationCheck')
