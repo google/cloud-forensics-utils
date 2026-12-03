@@ -455,6 +455,44 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
         gke.IsLegacyEndpointsDisabled({'autopilot': {'enabled': True}}))
 
   @typing.no_type_check
+  @mock.patch.object(k8s.K8sCluster, '_AuthorizationCheck')
+  @mock.patch('kubernetes.config.kube_config.KubeConfigLoader')
+  @mock.patch.object(gke.GkeCluster, 'GetOperation')
+  def testNullFieldsReturnDefaultsAndNonDictRaises(
+      self, mock_get_op, mock_loader_cls, _):
+    """Tests explicit None fields return defaults while non-dicts raise."""
+    null_fields_cluster = {
+        'endpoint': '35.192.0.10',
+        'masterAuth': {'clusterCaCertificate': 'ZmFrZS1jYQ=='},
+        'autopilot': None,
+        'nodeConfig': None,
+        'nodePools': None,
+        'networkPolicy': None,
+        'networkConfig': None,
+        'privateClusterConfig': None,
+        'controlPlaneEndpointsConfig': None,
+        'masterAuthorizedNetworksConfig': None,
+    }
+    self.assertFalse(gke.IsAutopilotEnabled(null_fields_cluster))
+    self.assertFalse(gke.IsWorkloadIdentityEnabled(null_fields_cluster))
+    self.assertFalse(gke.IsLegacyEndpointsDisabled(null_fields_cluster))
+    self.assertFalse(gke.IsNetworkPolicyEnabled(null_fields_cluster))
+    self.assertFalse(gke.IsPrivateEndpointEnabled(null_fields_cluster))
+    self.assertFalse(gke.IsPrivateNodesEnabled(null_fields_cluster))
+    self.assertFalse(gke.IsDnsExternalTrafficAllowed(null_fields_cluster))
+    self.assertFalse(
+        gke.IsMasterAuthorizedNetworksEnabled(null_fields_cluster))
+
+    # _GetK8sApiClient also tolerates explicit None config blocks.
+    mock_get_op.return_value = null_fields_cluster
+    gke.GkeCluster('fake-project-id', 'us-central1', 'null-fields')
+    mock_loader_cls.assert_called_once()
+
+    # Non-dict, non-None intermediate values still fail explicitly.
+    with self.assertRaises(KeyError):
+      gke.IsAutopilotEnabled({'autopilot': 'invalid'})
+
+  @typing.no_type_check
   @mock.patch.object(k8s.K8sCluster, '_AuthorizationCheck', mock.Mock)
   @mock.patch.object(gke.GkeCluster, '_GetK8sApiClient', mock.Mock)
   @mock.patch.object(gke.GkeCluster, 'GetOperation')

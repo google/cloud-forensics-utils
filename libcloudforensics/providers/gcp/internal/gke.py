@@ -47,24 +47,25 @@ def _GetNestedValue(
     data (Dict[str, Any]): Source dictionary (e.g. GKE cluster resource data).
     *keys (str): The key path to the nested value.
     default (Any): Optional. Value returned if any key along the path is
-        missing. Defaults to None.
+        missing or None. Defaults to None.
 
   Returns:
-    Any: The value at the end of the key path, or `default` if absent.
+    Any: The value at the end of the key path, or `default` if absent or None.
 
   Raises:
-    KeyError: If an intermediate object along the key path is not a dict.
+    KeyError: If an intermediate object along the key path is neither a dict
+        nor None.
   """
   current: Any = data
   for key in keys:
-    if isinstance(current, dict):
-      if key in current:
-        current = current[key]
-      else:
-        return default
-    else:
+    if current is None:
+      return default
+    if not isinstance(current, dict):
       raise KeyError('Nested object was not a dict.')
-  return current
+    if key not in current:
+      return default
+    current = current[key]
+  return default if current is None else current
 
 
 def IsAutopilotEnabled(cluster_data: Dict[str, Any]) -> bool:
@@ -180,13 +181,13 @@ def IsPrivateEndpointEnabled(cluster_data: Dict[str, Any]) -> bool:
       cluster_data, 'privateClusterConfig', 'enablePrivateEndpoint',
       default=False):
     return True
-  ip_cfg = _GetNestedValue(
-      cluster_data, 'controlPlaneEndpointsConfig', 'ipEndpointsConfig',
-      default={})
-  if isinstance(ip_cfg, dict) and ip_cfg.get('enabled') is True:
-    if ip_cfg.get('enablePublicEndpoint') is False:
-      return True
-  return False
+  return (
+      _GetNestedValue(
+          cluster_data, 'controlPlaneEndpointsConfig', 'ipEndpointsConfig',
+          'enabled') is True
+      and _GetNestedValue(
+          cluster_data, 'controlPlaneEndpointsConfig', 'ipEndpointsConfig',
+          'enablePublicEndpoint') is False)
 
 
 def IsPrivateNodesEnabled(cluster_data: Dict[str, Any]) -> bool:
@@ -218,12 +219,13 @@ def IsDnsExternalTrafficAllowed(cluster_data: Dict[str, Any]) -> bool:
     bool: True if a DNS endpoint is configured and allows external traffic,
         False otherwise.
   """
-  dns_cfg = _GetNestedValue(
-      cluster_data, 'controlPlaneEndpointsConfig', 'dnsEndpointConfig',
-      default={})
-  if not isinstance(dns_cfg, dict):
-    return False
-  return bool(dns_cfg.get('endpoint') and dns_cfg.get('allowExternalTraffic'))
+  return bool(
+      _GetNestedValue(
+          cluster_data, 'controlPlaneEndpointsConfig', 'dnsEndpointConfig',
+          'endpoint')
+      and _GetNestedValue(
+          cluster_data, 'controlPlaneEndpointsConfig', 'dnsEndpointConfig',
+          'allowExternalTraffic', default=False))
 
 
 def IsMasterAuthorizedNetworksEnabled(cluster_data: Dict[str, Any]) -> bool:
@@ -408,13 +410,12 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
     """
     # Retrieve cluster information via GKE API
     get_op = self.GetOperation()
-    dns_cfg = _GetNestedValue(
-        get_op, 'controlPlaneEndpointsConfig', 'dnsEndpointConfig', default={})
-    dns_endpoint = (
-        dns_cfg.get('endpoint') if isinstance(dns_cfg, dict) else None)
-    allow_external = (
-        bool(dns_cfg.get('allowExternalTraffic'))
-        if isinstance(dns_cfg, dict) else False)
+    dns_endpoint = _GetNestedValue(
+        get_op, 'controlPlaneEndpointsConfig', 'dnsEndpointConfig', 'endpoint')
+    allow_external = bool(
+        _GetNestedValue(
+            get_op, 'controlPlaneEndpointsConfig', 'dnsEndpointConfig',
+            'allowExternalTraffic', default=False))
 
     if use_dns_endpoint is True:
       if not dns_endpoint:
@@ -437,10 +438,10 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
       self._is_private_ip_connection = False
       return self._BuildDnsApiClient(dns_endpoint)
 
-    ip_cfg = _GetNestedValue(
-        get_op, 'controlPlaneEndpointsConfig', 'ipEndpointsConfig', default={})
+    ip_enabled = _GetNestedValue(
+        get_op, 'controlPlaneEndpointsConfig', 'ipEndpointsConfig', 'enabled')
     ip_endpoints_disabled = (
-        (isinstance(ip_cfg, dict) and ip_cfg.get('enabled') is False)
+        ip_enabled is False
         or (bool(dns_endpoint) and get_op.get('endpoint') == dns_endpoint))
     if ip_endpoints_disabled:
       if use_dns_endpoint is False:
@@ -610,15 +611,16 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
 
     Args:
       *keys (str): The key path to the nested value.
-      default (Any): Optional. If a key from the key path is not present,
+      default (Any): Optional. If a key along the path is missing or None,
           this value will be returned. Defaults to None.
 
     Returns:
       Any: The value at the end of the key path, or the default value if
-          a key was not present.
+          absent or None.
 
     Raises:
-      KeyError: If an object along the key path was not a dict.
+      KeyError: If an intermediate object along the key path is neither a dict
+          nor None.
     """
     return _GetNestedValue(self.GetOperation(), *keys, default=default)
 
