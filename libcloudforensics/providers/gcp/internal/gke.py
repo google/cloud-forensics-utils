@@ -305,10 +305,10 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
       project_id (str): The GCP project name.
       location (str): The GCP zone or region for this cluster.
       cluster_id (str): The name of the GKE cluster.
-      use_dns_endpoint (Optional[bool]): Optional. If True, force connecting
-          via the cluster's GKE DNS endpoint. If False, force connecting via
-          the IP endpoint. If None (default), automatically prefer the DNS
-          endpoint when `allowExternalTraffic` is enabled.
+      use_dns_endpoint (bool): Optional. If True, force connecting via the
+          cluster's GKE DNS endpoint. If False, force connecting via the IP
+          endpoint. If None (default), automatically prefer the DNS endpoint
+          when `allowExternalTraffic` is enabled.
 
     Raises:
       OperationFailedError: If connecting to a private-endpoint-only cluster
@@ -421,8 +421,7 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
     cluster IP `endpoint` with `masterAuth.clusterCaCertificate`.
 
     Args:
-      use_dns_endpoint (Optional[bool]): Optional override for DNS endpoint
-          selection.
+      use_dns_endpoint (bool): Optional. Override for DNS endpoint selection.
 
     Returns:
       client.ApiClient: An authenticated Kubernetes API client.
@@ -449,11 +448,10 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
             __name__)
       if not allow_external:
         logger.warning(
-            'Cluster %s has dnsEndpointConfig.allowExternalTraffic disabled. '
-            'Connecting via DNS endpoint %s requires authorized '
-            'internal/VPC access; external user traffic will be rejected. '
-            'For read-only enumeration without network access, use Cloud '
-            'Asset Inventory.',
+            'Cluster %s has dnsEndpointConfig.allowExternalTraffic disabled; '
+            'user traffic to DNS endpoint %s is rejected unless '
+            'allowExternalTraffic is enabled (or the caller has authorized '
+            'access). For read-only enumeration, use Cloud Asset Inventory.',
             self.name, dns_endpoint)
       self._is_private_ip_connection = False
       return self._BuildDnsApiClient(dns_endpoint)
@@ -468,7 +466,12 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
         ip_enabled is False
         or (bool(dns_endpoint) and get_op.get('endpoint') == dns_endpoint))
     if ip_endpoints_disabled:
-      if use_dns_endpoint is False:
+      if not dns_endpoint:
+        raise errors.ResourceNotFoundError(
+            'Cluster {0:s} has IP endpoints disabled and no DNS endpoint '
+            'configured.'.format(self.name),
+            __name__)
+      if use_dns_endpoint is False and allow_external:
         raise errors.ResourceNotFoundError(
             'Cluster {0:s} has IP endpoints disabled (DNS-only control '
             'plane). Remove use_dns_endpoint=False (or pass '
@@ -476,17 +479,12 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
             'Cloud Asset Inventory for read-only enumeration.'.format(
                 self.name),
             __name__)
-      if dns_endpoint:
-        raise errors.ResourceNotFoundError(
-            'Cluster {0:s} has IP endpoints disabled (DNS-only control '
-            'plane) and external DNS traffic is disabled. Pass '
-            'use_dns_endpoint=True if you have VPC connectivity to the DNS '
-            'endpoint, or use Cloud Asset Inventory for read-only '
-            'enumeration.'.format(self.name),
-            __name__)
       raise errors.ResourceNotFoundError(
-          'Cluster {0:s} has IP endpoints disabled and no DNS endpoint '
-          'configured.'.format(self.name),
+          'Cluster {0:s} has IP endpoints disabled (DNS-only control plane) '
+          'and dnsEndpointConfig.allowExternalTraffic is disabled. Enable '
+          'allowExternalTraffic (or pass use_dns_endpoint=True if you have '
+          'authorized access to the DNS endpoint), or use Cloud Asset '
+          'Inventory for read-only enumeration.'.format(self.name),
           __name__)
 
     if IsPrivateEndpointEnabled(get_op):
@@ -546,9 +544,11 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
     })
     loader.load_and_set(kubeconfig)
     if self._is_private_ip_connection:
-      # Keep default total retries for established connections, but disable
-      # connect retries so blackholed RFC 1918 control planes fail after one
-      # connect timeout instead of 4x.
+      # Disable TCP connect retries so blackholed RFC 1918 control planes fail
+      # after one connect timeout instead of 4x, while keeping default total
+      # retries for non-connect failures. Note: kubernetes's generated API does
+      # not expose per-request retries, so this applies client-wide for the
+      # lifetime of the GkeCluster instance (including subsequent calls).
       kubeconfig.retries = urllib3.Retry(total=3, connect=0)
     return client.ApiClient(kubeconfig)
 

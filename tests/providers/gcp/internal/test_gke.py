@@ -413,13 +413,18 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
     self.assertIn('IP endpoints disabled', str(ctx.exception))
     self.assertIn('use_dns_endpoint=False', str(ctx.exception))
 
-    # Case 2: Auto (use_dns_endpoint=None) with allowExternalTraffic=False.
+    # Case 2: allowExternalTraffic=False with use_dns_endpoint=None or False
+    # must direct caller to enable allowExternalTraffic (not suggest removing
+    # use_dns_endpoint=False, which would fail again).
     mock_get_op.return_value['controlPlaneEndpointsConfig'][
         'dnsEndpointConfig']['allowExternalTraffic'] = False
-    with self.assertRaises(errors.ResourceNotFoundError) as ctx:
-      gke.GkeCluster('fake-project-id', 'us-central1', 'dns-only')
-    self.assertIn('IP endpoints disabled', str(ctx.exception))
-    self.assertIn('use_dns_endpoint=True', str(ctx.exception))
+    for flag in (None, False):
+      with self.assertRaises(errors.ResourceNotFoundError) as ctx:
+        gke.GkeCluster(
+            'fake-project-id', 'us-central1', 'dns-only',
+            use_dns_endpoint=flag)
+      self.assertIn('allowExternalTraffic', str(ctx.exception))
+      self.assertNotIn('Remove use_dns_endpoint=False', str(ctx.exception))
 
     # Case 3: ipEndpointsConfig omits enabled (proto3 default), top-level
     # endpoint mirrors dnsEndpointConfig.endpoint.
@@ -438,15 +443,19 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
       gke.GkeCluster('fake-project-id', 'us-central1', 'dns-only')
     self.assertIn('IP endpoints disabled', str(ctx.exception))
 
-    # Case 4: IP endpoints disabled and no DNS endpoint configured.
+    # Case 4: IP endpoints disabled and no DNS endpoint configured (both
+    # use_dns_endpoint=None and use_dns_endpoint=False).
     mock_get_op.return_value = {
         'controlPlaneEndpointsConfig': {
             'ipEndpointsConfig': {'enabled': False},
         },
     }
-    with self.assertRaises(errors.ResourceNotFoundError) as ctx:
-      gke.GkeCluster('fake-project-id', 'us-central1', 'no-endpoints')
-    self.assertIn('no DNS endpoint configured', str(ctx.exception))
+    for flag in (None, False):
+      with self.assertRaises(errors.ResourceNotFoundError) as ctx:
+        gke.GkeCluster(
+            'fake-project-id', 'us-central1', 'no-endpoints',
+            use_dns_endpoint=flag)
+      self.assertIn('no DNS endpoint configured', str(ctx.exception))
 
     mock_loader_cls.assert_not_called()
 
