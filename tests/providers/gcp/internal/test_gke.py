@@ -89,8 +89,15 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
     self.assertEqual(cfg.host, 'https://gke-abc.us-central1.gke.goog')
     self.assertTrue(cfg.verify_ssl)
     self.assertIsNone(cfg.ssl_ca_cert)
-    self.assertEqual(cfg.api_key, {'authorization': 'oauth2-test-token'})
-    self.assertEqual(cfg.api_key_prefix, {'authorization': 'Bearer'})
+    self.assertEqual(
+        cfg.api_key,
+        {
+            'authorization': 'oauth2-test-token',
+            'BearerToken': 'oauth2-test-token',
+        })
+    self.assertEqual(
+        cfg.api_key_prefix,
+        {'authorization': 'Bearer', 'BearerToken': 'Bearer'})
     mock_default.assert_called_once_with(scopes=gke.CLOUD_PLATFORM_SCOPES)
     mock_creds.refresh.assert_called_once()
 
@@ -121,9 +128,17 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
         any('allowExternalTraffic' in msg for msg in log_ctx.output))
     cfg = cluster._api_client.configuration  # pylint: disable=protected-access
     self.assertEqual(cfg.host, 'https://gke-xyz.us-central1.gke.goog')
-    self.assertEqual(cfg.api_key, {'authorization': 'static-oauth2-token'})
+    self.assertEqual(
+        cfg.api_key,
+        {
+            'authorization': 'static-oauth2-token',
+            'BearerToken': 'static-oauth2-token',
+        })
     self.assertEqual(
         cfg.get_api_key_with_prefix('authorization'),
+        'Bearer static-oauth2-token')
+    self.assertEqual(
+        cfg.get_api_key_with_prefix('BearerToken'),
         'Bearer static-oauth2-token')
     mock_creds.refresh.assert_not_called()
 
@@ -163,11 +178,14 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
         cfg.get_api_key_with_prefix('authorization'), 'Bearer initial-token')
     self.assertEqual(mock_creds.refresh.call_count, 1)
 
-    # Once expired, hook refreshes and updates api_key['authorization'].
+    # Once expired, hook refreshes and updates both bearer api_key entries.
     mock_creds.valid = False
     self.assertEqual(
         cfg.get_api_key_with_prefix('authorization'), 'Bearer refreshed-token')
+    self.assertEqual(
+        cfg.get_api_key_with_prefix('BearerToken'), 'Bearer refreshed-token')
     self.assertEqual(cfg.api_key['authorization'], 'refreshed-token')
+    self.assertEqual(cfg.api_key['BearerToken'], 'refreshed-token')
     self.assertEqual(mock_creds.refresh.call_count, 2)
 
     # RefreshError during hook execution is wrapped as

@@ -399,14 +399,18 @@ class GkeCluster(cluster.K8sCluster, GoogleKubernetesEngine):
               '{1!s}'.format(dns_endpoint, exception),
               __name__) from exception
       config.api_key['authorization'] = creds.token
+      config.api_key['BearerToken'] = creds.token
 
     configuration = client.Configuration()
     configuration.host = 'https://{0:s}'.format(dns_endpoint)
     configuration.verify_ssl = True
-    # 'authorization' is the bearer key on kubernetes <36.0.0 (repo requires
-    # ^27.2.0) and a backward-compat alias on >=36.0.2 (avoid 36.0.0/36.0.1).
+    # Populate both 'authorization' (kubernetes <36) and 'BearerToken'
+    # (kubernetes >=36) so bearer auth works across client major versions.
     configuration.api_key = {}
-    configuration.api_key_prefix = {'authorization': 'Bearer'}
+    configuration.api_key_prefix = {
+        'authorization': 'Bearer',
+        'BearerToken': 'Bearer',
+    }
     _RefreshToken(configuration)
     configuration.refresh_api_key_hook = _RefreshToken
     return client.ApiClient(configuration)
