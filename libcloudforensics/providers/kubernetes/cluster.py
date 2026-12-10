@@ -14,7 +14,7 @@
 # limitations under the License.
 """Kubernetes cluster class, starting point for Kubernetes API calls."""
 import abc
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Iterable, Optional, List
 
 from kubernetes import client
 
@@ -27,14 +27,15 @@ from libcloudforensics.providers.kubernetes import workloads
 logging_utils.SetUpLogger(__name__)
 logger = logging_utils.GetLogger(__name__)
 
+# Bounded total timeout (seconds) for the initial SelfSubjectAccessReview so
+# unreachable endpoints (e.g. private control planes outside a VPC) fail fast.
+AUTH_CHECK_TIMEOUT_SECONDS = 10
+
 
 class K8sCluster(base.K8sClient, metaclass=abc.ABCMeta):
   """Abstract class representing a Kubernetes cluster."""
 
-  def __init__(
-      self,
-      api_client: client.ApiClient,
-      auth_check_timeout: Optional[Union[int, Tuple[int, int]]] = None) -> None:
+  def __init__(self, api_client: client.ApiClient) -> None:
     """Creates a K8sCluster object, checking the API client's authorization.
 
     This constructor calls an authorization check on the api_client, to see
@@ -43,15 +44,9 @@ class K8sCluster(base.K8sClient, metaclass=abc.ABCMeta):
 
     Args:
       api_client (client.ApiClient): The API client to the Kubernetes cluster.
-      auth_check_timeout (Optional[Union[int, Tuple[int, int]]]): Optional
-          timeout (total seconds or `(connect, read)` tuple) passed as
-          `_request_timeout` to the authorization check request.
     """
     super().__init__(api_client)
-    if auth_check_timeout is None:
-      self._AuthorizationCheck()
-    else:
-      self._AuthorizationCheck(request_timeout=auth_check_timeout)
+    self._AuthorizationCheck()
 
   def ListPods(self, namespace: Optional[str] = None) -> List[base.K8sPod]:
     """Lists the pods in this cluster.
@@ -184,23 +179,13 @@ class K8sCluster(base.K8sClient, metaclass=abc.ABCMeta):
         for service in services_.items
     ]
 
-  def _AuthorizationCheck(
-      self,
-      request_timeout: Optional[Union[int, Tuple[int, int]]] = None) -> None:
+  def _AuthorizationCheck(self) -> None:
     """Checks the authorization of this cluster's API client.
 
     Performs a check as per `kubectl auth can-i '*' '*' --all-namespaces`,
     logging a warning if the check did not return 'yes'.
-
-    Args:
-      request_timeout (Optional[Union[int, Tuple[int, int]]]): Optional timeout
-          (total seconds or `(connect, read)` tuple) forwarded as
-          `_request_timeout` to `create_self_subject_access_review`.
     """
     api = self._Api(client.AuthorizationV1Api)
-    kwargs: Dict[str, Any] = {}
-    if request_timeout is not None:
-      kwargs['_request_timeout'] = request_timeout
     response = api.create_self_subject_access_review(
         # Body from `kubectl auth can-i '*' '*' --all-namespaces`
         {'spec': {
@@ -208,7 +193,7 @@ class K8sCluster(base.K8sClient, metaclass=abc.ABCMeta):
                 'verb': '*', 'resource': '*'
             }
         }},
-        **kwargs)
+        _request_timeout=AUTH_CHECK_TIMEOUT_SECONDS)
     if not response.status.allowed:
       logger.warning(
           'This object\'s client is not authorized to perform all operations'

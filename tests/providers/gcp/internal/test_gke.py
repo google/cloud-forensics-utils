@@ -329,8 +329,7 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
     self.assertTrue(
         any('Cloud Asset Inventory' in msg for msg in log_ctx.output))
     mock_loader_cls.assert_called_once()
-    mock_auth_check.assert_called_once_with(
-        request_timeout=gke.PRIVATE_ENDPOINT_AUTH_TIMEOUT)
+    mock_auth_check.assert_called_once_with()
     cfg = cluster._api_client.configuration  # pylint: disable=protected-access
     self.assertEqual(cfg.retries.connect, 0)
     self.assertEqual(cfg.retries.total, 3)
@@ -368,7 +367,7 @@ class GoogleKubernetesEngineTest(unittest.TestCase):
     _, call_kwargs = (
         mock_auth_api.create_self_subject_access_review.call_args)
     self.assertEqual(
-        call_kwargs['_request_timeout'], gke.PRIVATE_ENDPOINT_AUTH_TIMEOUT)
+        call_kwargs['_request_timeout'], k8s.AUTH_CHECK_TIMEOUT_SECONDS)
 
   @typing.no_type_check
   @mock.patch.object(k8s.K8sCluster, '_AuthorizationCheck')
