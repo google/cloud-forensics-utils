@@ -14,11 +14,13 @@
 # limitations under the License.
 """Google Cloud Asset Inventory functionality."""
 
+import copy
 import re
 from typing import (
     TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 )
 
+from google.auth.credentials import CredentialsWithQuotaProject
 from google.auth.exceptions import DefaultCredentialsError
 from google.auth.exceptions import RefreshError
 
@@ -401,6 +403,34 @@ def FindInsecureRbacBindings(
   return findings
 
 
+def _CloneHttpWithQuotaProject(
+    request_http: Any, quota_project_id: str) -> Any:
+  """Clones an authorized HTTP transport with an updated quota project.
+
+  `google.auth.credentials.Credentials.apply` writes `x-goog-user-project` from
+  `credentials.quota_project_id` when executing requests, overwriting a manual
+  `X-Goog-User-Project` header whenever ADC has a default quota project.
+  Cloning the transport with `credentials.with_quota_project` applies the
+  override cleanly without mutating the shared client or changing the 2-arg
+  `common.CreateService` contract.
+
+  Args:
+    request_http (Any): The HTTP transport attached to a Google API request.
+    quota_project_id (str): Billing/quota project ID to apply.
+
+  Returns:
+    Any: A shallow copy of `request_http` with updated credentials, or None if
+        the transport's credentials do not support `with_quota_project`.
+  """
+  creds = getattr(request_http, 'credentials', None)
+  if isinstance(creds, CredentialsWithQuotaProject):
+    cloned_http = copy.copy(request_http)
+    cloned_http.credentials = creds.with_quota_project(  # type: ignore [no-untyped-call]
+        quota_project_id)
+    return cloned_http
+  return None
+
+
 class GoogleCloudAsset:
   """Class to call Google Cloud Asset Inventory APIs.
 
@@ -477,14 +507,23 @@ class GoogleCloudAsset:
 
     assets: List[Dict[str, Any]] = []
     next_token: Optional[str] = None
+    quota_http: Any = None
+    checked_quota_http = False
     while True:
       if next_token:
         kwargs['pageToken'] = next_token
       request = service.list(**kwargs)
       if effective_billing:
-        request.headers['X-Goog-User-Project'] = effective_billing
+        if not checked_quota_http:
+          quota_http = _CloneHttpWithQuotaProject(
+              getattr(request, 'http', None), effective_billing)
+          checked_quota_http = True
+        if quota_http is None:
+          request.headers['X-Goog-User-Project'] = effective_billing
       try:
-        response = request.execute()
+        response = (
+            request.execute(http=quota_http)
+            if quota_http is not None else request.execute())
       except (RefreshError, DefaultCredentialsError) as exception:
         raise errors.CredentialsConfigurationError(
             ': {0!s}. Something is wrong with your Application Default '

@@ -14,13 +14,16 @@
 # limitations under the License.
 """Tests for the gcp module - cloudasset.py."""
 
+import json
 import typing
 import unittest
 from unittest import mock
 
 from google.auth.exceptions import DefaultCredentialsError
 from google.auth.exceptions import RefreshError
+from google.oauth2 import credentials as oauth2_credentials
 from googleapiclient.errors import HttpError
+from googleapiclient.http import HttpRequest
 
 from libcloudforensics import errors
 from libcloudforensics.providers.gcp.internal import cloudasset
@@ -127,6 +130,65 @@ class GoogleCloudAssetTest(unittest.TestCase):
         resp=mock.Mock(status=403), content=b'Permission denied')
     with self.assertRaises(HttpError):
       cai.ListAssets()
+
+  @typing.no_type_check
+  @mock.patch.object(cloudasset.GoogleCloudAsset, 'CaiApi')
+  def testListAssetsOverridesAdcQuotaProjectViaClonedTransport(
+      self, mock_cai_api):
+    """Tests billing_project overrides ADC quota_project_id on the wire."""
+    captured_headers: typing.List[typing.Dict[str, str]] = []
+    pages = iter([
+        {
+            'assets': [{'name': 'asset-1', 'assetType': 'k8s.io/Pod'}],
+            'nextPageToken': 'token-2',
+        },
+        {
+            'assets': [{'name': 'asset-2', 'assetType': 'k8s.io/Node'}],
+        },
+    ])
+
+    class _AuthorizedTransport:
+      """Minimal AuthorizedHttp-compatible transport capturing wire headers."""
+
+      def __init__(self, credentials):
+        self.credentials = credentials
+
+      def request(  # pylint: disable=invalid-name
+          self, uri, method='GET', body=None, headers=None, **kwargs):
+        """Captures wire headers after applying credentials."""
+        del body, kwargs
+        req_headers = dict(headers or {})
+        self.credentials.before_request(mock.Mock(), method, uri, req_headers)
+        captured_headers.append(req_headers)
+        payload = json.dumps(next(pages)).encode('utf-8')
+        return mock.Mock(status=200), payload
+
+    adc_creds = oauth2_credentials.Credentials(
+        token='adc-token', quota_project_id='adc-default-quota-proj')
+    auth_http = _AuthorizedTransport(adc_creds)
+
+    def _MakeRequest(**_):
+      return HttpRequest(
+          auth_http,
+          lambda _resp, content: json.loads(content.decode('utf-8')),
+          'https://cloudasset.googleapis.com/v1/projects/target-proj/assets')
+
+    mock_cai_api.return_value.assets.return_value.list.side_effect = (
+        _MakeRequest)
+
+    cai = cloudasset.GoogleCloudAsset(
+        'target-proj', billing_project='override-billing-proj')
+    assets = cai.ListAssets()
+
+    self.assertEqual(len(assets), 2)
+    self.assertEqual(len(captured_headers), 2)
+    for hdrs in captured_headers:
+      self.assertEqual(hdrs.get('x-goog-user-project'), 'override-billing-proj')
+      self.assertNotIn('X-Goog-User-Project', hdrs)
+    # Original shared transport credentials must not be mutated.
+    self.assertEqual(adc_creds.quota_project_id, 'adc-default-quota-proj')
+    self.assertEqual(
+        auth_http.credentials.quota_project_id, 'adc-default-quota-proj')
 
   def testParseGkeClusterFromAssetName(self) -> None:
     """Tests regional, zonal, numeric project, and non-GKE asset names."""
