@@ -564,7 +564,8 @@ def QuarantineGKEWorkload(project_id: str,
                           cluster_id: str,
                           namespace: str,
                           workload_id: str,
-                          exempted_src_ips: Optional[List[str]] = None) -> None:
+                          exempted_src_ips: Optional[List[str]] = None,
+                          use_dns_endpoint: Optional[bool] = None) -> None:
   """Guides the analyst through quarantining a GKE workload.
 
   Args:
@@ -576,13 +577,16 @@ def QuarantineGKEWorkload(project_id: str,
     exempted_src_ips (List[str]): Optional. The list of source IPs to exempt
         in the GCP firewall rules when isolating the nodes. If not specified,
         no IPs are exempted.
+    use_dns_endpoint (bool): Optional. Override for GKE DNS endpoint usage. If
+        None, prefers DNS endpoint when external traffic is allowed.
 
   Raises:
     ResourceNotFoundError: If the workload isn't found.
   """
   logger.info('Starting GKE quarantining process...')
 
-  cluster = gke.GkeCluster(project_id, location, cluster_id)
+  cluster = gke.GkeCluster(
+      project_id, location, cluster_id, use_dns_endpoint=use_dns_endpoint)
   maybe_workload = cluster.FindWorkload(workload_id, namespace)
   if not maybe_workload:
     raise errors.ResourceNotFoundError(

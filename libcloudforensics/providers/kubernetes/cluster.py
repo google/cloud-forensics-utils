@@ -27,6 +27,10 @@ from libcloudforensics.providers.kubernetes import workloads
 logging_utils.SetUpLogger(__name__)
 logger = logging_utils.GetLogger(__name__)
 
+# Bounded total timeout (seconds) for the initial SelfSubjectAccessReview so
+# unreachable endpoints (e.g. private control planes outside a VPC) fail fast.
+AUTH_CHECK_TIMEOUT_SECONDS = 10
+
 
 class K8sCluster(base.K8sClient, metaclass=abc.ABCMeta):
   """Abstract class representing a Kubernetes cluster."""
@@ -188,7 +192,8 @@ class K8sCluster(base.K8sClient, metaclass=abc.ABCMeta):
             'resourceAttributes': {
                 'verb': '*', 'resource': '*'
             }
-        }})
+        }},
+        _request_timeout=AUTH_CHECK_TIMEOUT_SECONDS)
     if not response.status.allowed:
       logger.warning(
           'This object\'s client is not authorized to perform all operations'
