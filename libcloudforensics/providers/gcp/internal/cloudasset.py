@@ -72,6 +72,7 @@ _GKE_ASSET_GROUPS: Tuple[str, ...] = (
     'network_policies',
     'workloads',
     'rbac',
+    'other',
 )
 
 _GKE_ASSET_TYPE_TO_GROUP: Dict[str, str] = {
@@ -138,6 +139,18 @@ PRIVILEGED_RBAC_VERBS = frozenset({
 })
 
 
+def _AsDict(value: Any) -> Dict[str, Any]:
+  """Returns `value` if it is a dict, otherwise an empty dict.
+
+  Args:
+    value (Any): Candidate dictionary value from a parsed API payload.
+
+  Returns:
+    Dict[str, Any]: `value` when it is a dict, or `{}` otherwise.
+  """
+  return value if isinstance(value, dict) else {}
+
+
 def _EmptyGkeAssetGroup() -> Dict[str, List[Dict[str, Any]]]:
   """Returns an empty grouped GKE asset dictionary.
 
@@ -175,14 +188,13 @@ def GroupGkeAssetsByType(
   Returns:
     Dict[str, List[Dict[str, Any]]]: Dictionary keyed by `clusters`,
         `node_pools`, `nodes`, `pods`, `services`, `ingresses`,
-        `network_policies`, `workloads`, and `rbac`.
+        `network_policies`, `workloads`, `rbac`, and `other`.
   """
   grouped = _EmptyGkeAssetGroup()
   for asset in assets:
     asset_type = asset.get('assetType') or ''
-    group = _GKE_ASSET_TYPE_TO_GROUP.get(asset_type)
-    if group:
-      grouped[group].append(asset)
+    group = _GKE_ASSET_TYPE_TO_GROUP.get(asset_type, 'other')
+    grouped[group].append(asset)
   return grouped
 
 
@@ -206,9 +218,7 @@ def GroupGkeAssetsByCluster(
       logger.debug(
           'Skipping asset without GKE cluster path: {0:s}'.format(asset_name))
       continue
-    group = _GKE_ASSET_TYPE_TO_GROUP.get(asset.get('assetType') or '')
-    if not group:
-      continue
+    group = _GKE_ASSET_TYPE_TO_GROUP.get(asset.get('assetType') or '', 'other')
     if parsed not in by_cluster:
       by_cluster[parsed] = _EmptyGkeAssetGroup()
     by_cluster[parsed][group].append(asset)
@@ -277,7 +287,7 @@ def _AnalyzeRoleRules(role_data: Optional[Dict[str, Any]]) -> List[str]:
   Returns:
     List[str]: List of unique risk descriptions found in the role rules.
   """
-  if not role_data:
+  if not isinstance(role_data, dict):
     return []
 
   reasons: List[str] = []
@@ -288,11 +298,17 @@ def _AnalyzeRoleRules(role_data: Optional[Dict[str, Any]]) -> List[str]:
       seen.add(reason)
       reasons.append(reason)
 
-  for rule in role_data.get('rules') or []:
+  raw_rules = role_data.get('rules')
+  if not isinstance(raw_rules, list):
+    return []
+
+  for rule in raw_rules:
     if not isinstance(rule, dict):
       continue
-    verbs = set(rule.get('verbs') or [])
-    resources = set(rule.get('resources') or [])
+    raw_verbs = rule.get('verbs')
+    raw_resources = rule.get('resources')
+    verbs = set(raw_verbs) if isinstance(raw_verbs, list) else set()
+    resources = set(raw_resources) if isinstance(raw_resources, list) else set()
 
     if '*' in verbs:
       _AddReason('Role grants wildcard verb (*)')
@@ -337,8 +353,9 @@ def FindInsecureRbacBindings(
 
   Returns:
     List[Dict[str, Any]]: List of finding dictionaries with keys
-        `binding_kind`, `namespace`, `binding_name`, `role_kind`,
-        `role_name`, `subject_kind`, `subject_name`, and `reason`.
+        `location`, `cluster`, `binding_kind`, `namespace`, `binding_name`,
+        `role_kind`, `role_name`, `subject_kind`, `subject_name`, and
+        `reason`.
   """
   if isinstance(assets, dict):
     asset_iter: Iterable[Dict[str, Any]] = assets.get('rbac') or []
@@ -352,11 +369,15 @@ def FindInsecureRbacBindings(
   bindings: List[Tuple[Optional[Tuple[str, str]], str, Dict[str, Any]]] = []
 
   for asset in asset_iter:
+    if not isinstance(asset, dict):
+      continue
     asset_type = asset.get('assetType') or ''
-    cluster_key = ParseGkeClusterFromAssetName(asset.get('name') or '')
-    resource = asset.get('resource')
-    data = (resource.get('data') if isinstance(resource, dict) else None) or {}
-    metadata = data.get('metadata') or {}
+    raw_name = asset.get('name')
+    cluster_key = ParseGkeClusterFromAssetName(
+        raw_name if isinstance(raw_name, str) else '')
+    resource = _AsDict(asset.get('resource'))
+    data = _AsDict(resource.get('data'))
+    metadata = _AsDict(data.get('metadata'))
     name = metadata.get('name') or ''
     namespace = metadata.get('namespace') or ''
 
@@ -371,10 +392,10 @@ def FindInsecureRbacBindings(
 
   findings: List[Dict[str, Any]] = []
   for cluster_key, binding_kind, binding in bindings:
-    metadata = binding.get('metadata') or {}
+    metadata = _AsDict(binding.get('metadata'))
     binding_name = metadata.get('name') or ''
     binding_namespace = metadata.get('namespace') or ''
-    role_ref = binding.get('roleRef') or {}
+    role_ref = _AsDict(binding.get('roleRef'))
     role_kind = role_ref.get('kind') or ''
     role_name = role_ref.get('name') or ''
 
@@ -395,7 +416,11 @@ def FindInsecureRbacBindings(
         if role_kind == 'ClusterRole' else frozenset()
     )
 
-    for subject in binding.get('subjects') or []:
+    raw_subjects = binding.get('subjects')
+    subjects = raw_subjects if isinstance(raw_subjects, list) else []
+    finding_location, finding_cluster = cluster_key if cluster_key else ('', '')
+
+    for subject in subjects:
       if not isinstance(subject, dict):
         continue
       subject_kind = subject.get('kind') or ''
@@ -427,6 +452,8 @@ def FindInsecureRbacBindings(
             else subject_name
         )
         findings.append({
+            'location': finding_location,
+            'cluster': finding_cluster,
             'binding_kind': binding_kind,
             'namespace': binding_namespace,
             'binding_name': binding_name,
@@ -602,8 +629,12 @@ class GoogleCloudAsset:
     Returns:
       Dict[str, List[Dict[str, Any]]]: Grouped asset dictionary keyed by
           `clusters`, `node_pools`, `nodes`, `pods`, `services`,
-          `ingresses`, `network_policies`, `workloads`, and `rbac`.
+          `ingresses`, `network_policies`, `workloads`, `rbac`, and `other`
+          (for custom K8s asset types outside the standard groups).
     """
+    if asset_types is not None and not asset_types:
+      return _EmptyGkeAssetGroup()
+
     if asset_types is None:
       effective_types = list(GKE_CORE_ASSET_TYPES)
       if include_workloads:

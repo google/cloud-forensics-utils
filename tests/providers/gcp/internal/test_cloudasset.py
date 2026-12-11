@@ -312,6 +312,39 @@ class GoogleCloudAssetTest(unittest.TestCase):
         billing_project=None,
     )
 
+  @typing.no_type_check
+  @mock.patch.object(cloudasset.GoogleCloudAsset, 'ListAssets')
+  def testListGkeClusterAssetsEmptyAndCustomAssetTypes(self, mock_list_assets):
+    """Tests empty asset_types skips RPC and custom types land in 'other'."""
+    cai = cloudasset.GoogleCloudAsset('p1')
+
+    # Explicit empty list returns empty group without querying CAI.
+    empty = cai.ListGkeClusterAssets(asset_types=[])
+    mock_list_assets.assert_not_called()
+    self.assertEqual(empty['pods'], [])
+    self.assertEqual(empty['other'], [])
+
+    # Custom K8s asset types (e.g. CronJob) are preserved under 'other'.
+    cron_asset = {
+        'name': (
+            '//container.googleapis.com/projects/p1/locations/us-central1/'
+            'clusters/target-c/batch/namespaces/default/cronjobs/nightly'),
+        'assetType': 'batch.k8s.io/CronJob',
+    }
+    mock_list_assets.return_value = [cron_asset]
+    grouped = cai.ListGkeClusterAssets(
+        cluster_name='target-c',
+        location='us-central1',
+        asset_types=['batch.k8s.io/CronJob'],
+    )
+    mock_list_assets.assert_called_once_with(
+        asset_types=['batch.k8s.io/CronJob'],
+        content_type='RESOURCE',
+        read_time=None,
+        billing_project=None,
+    )
+    self.assertEqual(grouped['other'], [cron_asset])
+
   def testFindInsecureRbacBindings(self) -> None:
     """Tests positive detections and default GKE allowlist filtering."""
     rbac_assets = [
@@ -492,13 +525,47 @@ class GoogleCloudAssetTest(unittest.TestCase):
     self.assertIn(('spoofed-discovery', 'system:authenticated'), by_key)
 
   def testFindInsecureRbacBindingsMultiClusterAndNullFields(self) -> None:
-    """Tests per-cluster role isolation and explicit None field resilience."""
+    """Tests per-cluster role isolation, attribution, and malformed fields."""
     assets: typing.List[typing.Dict[str, typing.Any]] = [
-        # Explicit None fields (e.g. from sparse CAI exports) must not crash.
+        # Explicit None and non-dict fields must not crash.
         {
             'name': None,
             'assetType': 'rbac.authorization.k8s.io/ClusterRoleBinding',
             'resource': None,
+        },
+        {
+            'name': (
+                '//container.googleapis.com/projects/fake-proj/locations/'
+                'us-central1/clusters/c1/rbac.authorization.k8s.io/'
+                'clusterrolebindings/malformed'),
+            'assetType': 'rbac.authorization.k8s.io/ClusterRoleBinding',
+            'resource': {'data': 'not-a-dict'},
+        },
+        {
+            'name': (
+                '//container.googleapis.com/projects/fake-proj/locations/'
+                'us-central1/clusters/c1/rbac.authorization.k8s.io/'
+                'clusterrolebindings/malformed-nested'),
+            'assetType': 'rbac.authorization.k8s.io/ClusterRoleBinding',
+            'resource': {
+                'data': {
+                    'metadata': 'not-a-dict',
+                    'roleRef': ['not-a-dict'],
+                    'subjects': 'not-a-list',
+                }
+            },
+        },
+        # Synthetic asset without a GKE cluster path -> empty location/cluster.
+        {
+            'name': 'synthetic-binding',
+            'assetType': 'rbac.authorization.k8s.io/ClusterRoleBinding',
+            'resource': {
+                'data': {
+                    'metadata': {'name': 'no-cluster-admin'},
+                    'roleRef': {'kind': 'ClusterRole', 'name': 'cluster-admin'},
+                    'subjects': [{'kind': 'User', 'name': 'ext@example.com'}],
+                }
+            },
         },
         # Cluster c1 has a benign ClusterRole named 'ops-role'.
         _MakeRbacAsset(
@@ -539,9 +606,13 @@ class GoogleCloudAssetTest(unittest.TestCase):
     ]
 
     findings = cloudasset.FindInsecureRbacBindings(assets)
-    self.assertEqual(len(findings), 1)
-    self.assertEqual(findings[0]['binding_name'], 'c2-ops')
-    self.assertEqual(findings[0]['subject_name'], 'priv@example.com')
+    by_binding = {f['binding_name']: f for f in findings}
+    self.assertEqual(set(by_binding.keys()), {'c2-ops', 'no-cluster-admin'})
+    self.assertEqual(by_binding['c2-ops']['location'], 'us-central1')
+    self.assertEqual(by_binding['c2-ops']['cluster'], 'c2')
+    self.assertEqual(by_binding['c2-ops']['subject_name'], 'priv@example.com')
+    self.assertEqual(by_binding['no-cluster-admin']['location'], '')
+    self.assertEqual(by_binding['no-cluster-admin']['cluster'], '')
 
   def testFindInsecureRbacBindingsUserBoundServiceAccount(self) -> None:
     """Tests ServiceAccounts bound as kind: User cannot bypass detection."""
