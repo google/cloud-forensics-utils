@@ -203,6 +203,21 @@ def GroupGkeAssetsByCluster(
   return by_cluster
 
 
+def _IsSystemServiceAccountNamespace(namespace: str) -> bool:
+  """Returns whether a namespace holds built-in K8s/GKE system service accounts.
+
+  Args:
+    namespace (str): Kubernetes namespace name.
+
+  Returns:
+    bool: True if the namespace is a built-in K8s/GKE system namespace.
+  """
+  return (
+      namespace in SYSTEM_SERVICE_ACCOUNT_NAMESPACES
+      or namespace.startswith('gke-managed-')
+  )
+
+
 def _IsSystemSubject(
     subject_kind: str,
     subject_name: str,
@@ -211,8 +226,9 @@ def _IsSystemSubject(
 
   Public/wildcard subjects (such as `system:anonymous`,
   `system:authenticated`, `system:unauthenticated`, and
-  `system:serviceaccounts`) are intentionally NOT treated as safe system
-  subjects.
+  `system:serviceaccounts`) and non-system ServiceAccounts (whether bound as
+  `kind: ServiceAccount` or as `kind: User` with a `system:serviceaccount:`
+  prefix) are intentionally NOT treated as safe system subjects.
 
   Args:
     subject_kind (str): Kubernetes subject kind (User, Group, ServiceAccount).
@@ -223,12 +239,17 @@ def _IsSystemSubject(
     bool: True if the subject is a built-in Kubernetes/GKE system identity.
   """
   if subject_kind == 'ServiceAccount':
-    return (
-        subject_namespace in SYSTEM_SERVICE_ACCOUNT_NAMESPACES
-        or subject_namespace.startswith('gke-managed-')
-    )
+    return _IsSystemServiceAccountNamespace(subject_namespace)
   if subject_name in PUBLIC_OR_WILDCARD_SUBJECTS:
     return False
+  if subject_name.startswith('system:serviceaccount:'):
+    parts = subject_name.split(':')
+    return (
+        subject_kind == 'User'
+        and len(parts) == 4
+        and bool(parts[3])
+        and _IsSystemServiceAccountNamespace(parts[2])
+    )
   if subject_name.startswith('system:serviceaccounts:'):
     return False
   return subject_name.startswith('system:')

@@ -543,6 +543,58 @@ class GoogleCloudAssetTest(unittest.TestCase):
     self.assertEqual(findings[0]['binding_name'], 'c2-ops')
     self.assertEqual(findings[0]['subject_name'], 'priv@example.com')
 
+  def testFindInsecureRbacBindingsUserBoundServiceAccount(self) -> None:
+    """Tests ServiceAccounts bound as kind: User cannot bypass detection."""
+    assets = [
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/ClusterRoleBinding',
+            'clusterrolebindings/user-sa-admin',
+            {
+                'metadata': {'name': 'user-sa-admin'},
+                'roleRef': {'kind': 'ClusterRole', 'name': 'cluster-admin'},
+                'subjects': [
+                    # Non-system SA bound as User -> MUST be flagged
+                    {
+                        'kind': 'User',
+                        'name': 'system:serviceaccount:default:app-sa',
+                    },
+                    # Built-in system SAs bound as User -> ignored
+                    {
+                        'kind': 'User',
+                        'name': 'system:serviceaccount:kube-system:controller',
+                    },
+                    {
+                        'kind': 'User',
+                        'name': 'system:serviceaccount:gke-managed-cim:agent',
+                    },
+                    # Malformed / non-User system:serviceaccount: -> flagged
+                    {
+                        'kind': 'User',
+                        'name': 'system:serviceaccount:kube-system:a:b',
+                    },
+                    {
+                        'kind': 'User',
+                        'name': 'system:serviceaccount:kube-system:',
+                    },
+                    {
+                        'kind': 'Group',
+                        'name': 'system:serviceaccount:kube-system:grp',
+                    },
+                ],
+            }),
+    ]
+
+    findings = cloudasset.FindInsecureRbacBindings(assets)
+    flagged_subjects = {f['subject_name'] for f in findings}
+    self.assertEqual(
+        flagged_subjects,
+        {
+            'system:serviceaccount:default:app-sa',
+            'system:serviceaccount:kube-system:a:b',
+            'system:serviceaccount:kube-system:',
+            'system:serviceaccount:kube-system:grp',
+        })
+
   def testProjectCloudAssetProperty(self) -> None:
     """Tests GoogleCloudProject.cloudasset lazy initialization."""
     proj = gcp_project.GoogleCloudProject('fake-project')
