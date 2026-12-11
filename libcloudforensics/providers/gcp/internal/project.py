@@ -31,6 +31,8 @@ import libcloudforensics.providers.gcp.internal.storagetransfer\
 import libcloudforensics.providers.gcp.internal.cloudsql as cloudsql_module
 import libcloudforensics.providers.gcp.internal.cloudresourcemanager\
   as cloudresourcemanager_module
+import libcloudforensics.providers.gcp.internal.cloudasset\
+  as cloudasset_module
 import libcloudforensics.providers.gcp.internal.serviceusage\
   as serviceusage_module
 import libcloudforensics.providers.gcp.internal.bigquery as bigquery_module
@@ -85,6 +87,7 @@ class GoogleCloudProject:
     self._monitoring = None  # type: Optional[monitoring_module.GoogleCloudMonitoring]
     self._cloudsql = None  # type: Optional[cloudsql_module.GoogleCloudSQL]
     self._cloudresourcemanager = None  # type: Optional[cloudresourcemanager_module.GoogleCloudResourceManager]
+    self._cloudasset = None  # type: Optional[cloudasset_module.GoogleCloudAsset]
     self._serviceusage = None  # type: Optional[serviceusage_module.GoogleServiceUsage]
     # pylint: enable=line-too-long
     self._bigquery = None  # type: Optional[bigquery_module.GoogleBigQuery]
@@ -242,6 +245,19 @@ class GoogleCloudProject:
         cloudresourcemanager_module.GoogleCloudResourceManager(
             self.project_id))
     return self._cloudresourcemanager
+
+  @property
+  def cloudasset(self) -> cloudasset_module.GoogleCloudAsset:
+    """Get a GoogleCloudAsset object for the project.
+
+    Returns:
+      GoogleCloudAsset: Object that represents Google Cloud Asset Inventory.
+    """
+
+    if self._cloudasset:
+      return self._cloudasset
+    self._cloudasset = cloudasset_module.GoogleCloudAsset(self.project_id)
+    return self._cloudasset
 
   @property
   def serviceusage(self) -> serviceusage_module.GoogleServiceUsage:
