@@ -30,12 +30,14 @@ from libcloudforensics.providers.gcp.internal import project as gcp_project
 def _MakeRbacAsset(
     asset_type: str,
     name: str,
-    data: dict[str, typing.Any]) -> dict[str, typing.Any]:
+    data: typing.Dict[str, typing.Any],
+    cluster: str = 'c1') -> typing.Dict[str, typing.Any]:
   """Builds a minimal CAI RBAC asset dictionary for tests."""
   return {
       'name': (
           '//container.googleapis.com/projects/fake-proj/locations/us-central1/'
-          'clusters/c1/rbac.authorization.k8s.io/{0:s}'.format(name)),
+          'clusters/{0:s}/rbac.authorization.k8s.io/{1:s}'.format(
+              cluster, name)),
       'assetType': asset_type,
       'resource': {'data': data},
   }
@@ -426,6 +428,58 @@ class GoogleCloudAssetTest(unittest.TestCase):
     self.assertIn('wildcard resource', ns_wild['reason'])
 
     self.assertIn(('spoofed-discovery', 'system:authenticated'), by_key)
+
+  def testFindInsecureRbacBindingsMultiClusterAndNullFields(self) -> None:
+    """Tests per-cluster role isolation and explicit None field resilience."""
+    assets: typing.List[typing.Dict[str, typing.Any]] = [
+        # Explicit None fields (e.g. from sparse CAI exports) must not crash.
+        {
+            'name': None,
+            'assetType': 'rbac.authorization.k8s.io/ClusterRoleBinding',
+            'resource': None,
+        },
+        # Cluster c1 has a benign ClusterRole named 'ops-role'.
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/ClusterRole',
+            'clusterroles/ops-role',
+            {
+                'metadata': {'name': 'ops-role'},
+                'rules': [{'resources': ['pods'], 'verbs': ['get', 'list']}],
+            },
+            cluster='c1'),
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/ClusterRoleBinding',
+            'clusterrolebindings/c1-ops',
+            {
+                'metadata': {'name': 'c1-ops'},
+                'roleRef': {'kind': 'ClusterRole', 'name': 'ops-role'},
+                'subjects': [{'kind': 'User', 'name': 'benign@example.com'}],
+            },
+            cluster='c1'),
+        # Cluster c2 has a privileged ClusterRole with the same name 'ops-role'.
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/ClusterRole',
+            'clusterroles/ops-role',
+            {
+                'metadata': {'name': 'ops-role'},
+                'rules': [{'resources': ['*'], 'verbs': ['*']}],
+            },
+            cluster='c2'),
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/ClusterRoleBinding',
+            'clusterrolebindings/c2-ops',
+            {
+                'metadata': {'name': 'c2-ops'},
+                'roleRef': {'kind': 'ClusterRole', 'name': 'ops-role'},
+                'subjects': [{'kind': 'User', 'name': 'priv@example.com'}],
+            },
+            cluster='c2'),
+    ]
+
+    findings = cloudasset.FindInsecureRbacBindings(assets)
+    self.assertEqual(len(findings), 1)
+    self.assertEqual(findings[0]['binding_name'], 'c2-ops')
+    self.assertEqual(findings[0]['subject_name'], 'priv@example.com')
 
   def testProjectCloudAssetProperty(self) -> None:
     """Tests GoogleCloudProject.cloudasset lazy initialization."""

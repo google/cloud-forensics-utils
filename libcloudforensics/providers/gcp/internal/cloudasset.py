@@ -134,14 +134,14 @@ def _EmptyGkeAssetGroup() -> Dict[str, List[Dict[str, Any]]]:
 
 
 def ParseGkeClusterFromAssetName(asset_name: str) -> Optional[Tuple[str, str]]:
-  """Extracts (location, cluster_name) from a CAI GKE full resource name.
+  """Extracts (location, cluster_name) from a Cloud Asset Inventory (CAI) name.
 
   Args:
     asset_name (str): Cloud Asset Inventory full resource name, e.g.
-        ``//container.googleapis.com/projects/p/locations/l/clusters/c/...``.
+        `//container.googleapis.com/projects/p/locations/l/clusters/c/...`.
 
   Returns:
-    Optional[Tuple[str, str]]: Tuple of ``(location, cluster_name)`` if the
+    Optional[Tuple[str, str]]: Tuple of `(location, cluster_name)` if the
         asset name matches a GKE cluster resource, or None otherwise.
   """
   match = _GKE_ASSET_NAME_RE.match(asset_name)
@@ -159,13 +159,13 @@ def GroupGkeAssetsByType(
     assets (Iterable[Dict[str, Any]]): Cloud Asset Inventory asset dicts.
 
   Returns:
-    Dict[str, List[Dict[str, Any]]]: Dictionary keyed by ``clusters``,
-        ``node_pools``, ``nodes``, ``pods``, ``services``, ``ingresses``,
-        ``network_policies``, ``workloads``, and ``rbac``.
+    Dict[str, List[Dict[str, Any]]]: Dictionary keyed by `clusters`,
+        `node_pools`, `nodes`, `pods`, `services`, `ingresses`,
+        `network_policies`, `workloads`, and `rbac`.
   """
   grouped = _EmptyGkeAssetGroup()
   for asset in assets:
-    asset_type = asset.get('assetType', '')
+    asset_type = asset.get('assetType') or ''
     group = _GKE_ASSET_TYPE_TO_GROUP.get(asset_type)
     if group:
       grouped[group].append(asset)
@@ -182,17 +182,17 @@ def GroupGkeAssetsByCluster(
 
   Returns:
     Dict[Tuple[str, str], Dict[str, List[Dict[str, Any]]]]: Mapping from
-        ``(location, cluster_name)`` to its grouped asset dictionary.
+        `(location, cluster_name)` to its grouped asset dictionary.
   """
   by_cluster: Dict[Tuple[str, str], Dict[str, List[Dict[str, Any]]]] = {}
   for asset in assets:
-    parsed = ParseGkeClusterFromAssetName(asset.get('name', ''))
+    asset_name = asset.get('name') or ''
+    parsed = ParseGkeClusterFromAssetName(asset_name)
     if not parsed:
       logger.debug(
-          'Skipping asset without GKE cluster path: {0:s}'.format(
-              asset.get('name', '')))
+          'Skipping asset without GKE cluster path: {0:s}'.format(asset_name))
       continue
-    group = _GKE_ASSET_TYPE_TO_GROUP.get(asset.get('assetType', ''))
+    group = _GKE_ASSET_TYPE_TO_GROUP.get(asset.get('assetType') or '')
     if not group:
       continue
     if parsed not in by_cluster:
@@ -207,9 +207,9 @@ def _IsSystemSubject(
     subject_namespace: str) -> bool:
   """Determines whether an RBAC subject is a built-in K8s/GKE system identity.
 
-  Public/wildcard subjects (such as ``system:anonymous``,
-  ``system:authenticated``, ``system:unauthenticated``, and
-  ``system:serviceaccounts``) are intentionally NOT treated as safe system
+  Public/wildcard subjects (such as `system:anonymous`,
+  `system:authenticated`, `system:unauthenticated`, and
+  `system:serviceaccounts`) are intentionally NOT treated as safe system
   subjects.
 
   Args:
@@ -236,7 +236,7 @@ def _AnalyzeRoleRules(role_data: Optional[Dict[str, Any]]) -> List[str]:
   """Inspects RBAC Role/ClusterRole rules for privilege-escalation risks.
 
   Args:
-    role_data (Optional[Dict[str, Any]]): The ``resource.data`` dict of a
+    role_data (Dict[str, Any]): Optional. The `resource.data` dict of a
         ClusterRole or Role asset.
 
   Returns:
@@ -281,65 +281,73 @@ def FindInsecureRbacBindings(
 ) -> List[Dict[str, Any]]:
   """Identifies insecure Kubernetes RBAC bindings from CAI assets.
 
+  Role lookups are scoped per GKE cluster (parsed from each asset's `name`) so
+  assets from multiple clusters can be analyzed safely without cross-cluster
+  role-name collisions.
+
   Flags:
-    1. Public/wildcard subjects (``system:anonymous``,
-       ``system:unauthenticated``, ``system:authenticated``,
-       ``system:serviceaccounts``) bound to roles outside the default GKE
+    1. Public/wildcard subjects (`system:anonymous`,
+       `system:unauthenticated`, `system:authenticated`,
+       `system:serviceaccounts`) bound to roles outside the default GKE
        discovery/public-info allowlist.
-    2. Non-system subjects bound to ``cluster-admin`` or to a ``ClusterRole`` /
-       ``Role`` granting ``nodes/proxy``, ``escalate``, ``bind``,
-       ``impersonate``, ``serviceaccounts/token`` creation, or wildcard ``*``
+    2. Non-system subjects bound to `cluster-admin` or to a `ClusterRole` /
+       `Role` granting `nodes/proxy`, `escalate`, `bind`,
+       `impersonate`, `serviceaccounts/token` creation, or wildcard `*`
        verbs/resources.
 
   Args:
     assets (Union[Iterable[Dict[str, Any]], Dict[str, List[Dict[str, Any]]]]):
         Either an iterable of CAI asset dicts or a grouped dictionary returned
-        by ``ListGkeClusterAssets``.
+        by `ListGkeClusterAssets`.
 
   Returns:
     List[Dict[str, Any]]: List of finding dictionaries with keys
-        ``binding_kind``, ``namespace``, ``binding_name``, ``role_kind``,
-        ``role_name``, ``subject_kind``, ``subject_name``, and ``reason``.
+        `binding_kind`, `namespace`, `binding_name`, `role_kind`,
+        `role_name`, `subject_kind`, `subject_name`, and `reason`.
   """
   if isinstance(assets, dict):
-    asset_iter: Iterable[Dict[str, Any]] = assets.get('rbac', [])
+    asset_iter: Iterable[Dict[str, Any]] = assets.get('rbac') or []
   else:
     asset_iter = assets
 
-  cluster_roles: Dict[str, Dict[str, Any]] = {}
-  roles: Dict[Tuple[str, str], Dict[str, Any]] = {}
-  bindings: List[Tuple[str, Dict[str, Any]]] = []
+  cluster_roles: Dict[
+      Tuple[Optional[Tuple[str, str]], str], Dict[str, Any]] = {}
+  roles: Dict[
+      Tuple[Optional[Tuple[str, str]], str, str], Dict[str, Any]] = {}
+  bindings: List[Tuple[Optional[Tuple[str, str]], str, Dict[str, Any]]] = []
 
   for asset in asset_iter:
-    asset_type = asset.get('assetType', '')
-    data = asset.get('resource', {}).get('data') or {}
+    asset_type = asset.get('assetType') or ''
+    cluster_key = ParseGkeClusterFromAssetName(asset.get('name') or '')
+    resource = asset.get('resource')
+    data = (resource.get('data') if isinstance(resource, dict) else None) or {}
     metadata = data.get('metadata') or {}
-    name = metadata.get('name', '')
-    namespace = metadata.get('namespace', '')
+    name = metadata.get('name') or ''
+    namespace = metadata.get('namespace') or ''
 
     if asset_type == 'rbac.authorization.k8s.io/ClusterRole' and name:
-      cluster_roles[name] = data
+      cluster_roles[(cluster_key, name)] = data
     elif asset_type == 'rbac.authorization.k8s.io/Role' and name:
-      roles[(namespace, name)] = data
+      roles[(cluster_key, namespace, name)] = data
     elif asset_type == 'rbac.authorization.k8s.io/ClusterRoleBinding':
-      bindings.append(('ClusterRoleBinding', data))
+      bindings.append((cluster_key, 'ClusterRoleBinding', data))
     elif asset_type == 'rbac.authorization.k8s.io/RoleBinding':
-      bindings.append(('RoleBinding', data))
+      bindings.append((cluster_key, 'RoleBinding', data))
 
   findings: List[Dict[str, Any]] = []
-  for binding_kind, binding in bindings:
+  for cluster_key, binding_kind, binding in bindings:
     metadata = binding.get('metadata') or {}
-    binding_name = metadata.get('name', '')
-    binding_namespace = metadata.get('namespace', '')
+    binding_name = metadata.get('name') or ''
+    binding_namespace = metadata.get('namespace') or ''
     role_ref = binding.get('roleRef') or {}
-    role_kind = role_ref.get('kind', '')
-    role_name = role_ref.get('name', '')
+    role_kind = role_ref.get('kind') or ''
+    role_name = role_ref.get('name') or ''
 
     role_data: Optional[Dict[str, Any]] = None
     if role_kind == 'ClusterRole':
-      role_data = cluster_roles.get(role_name)
+      role_data = cluster_roles.get((cluster_key, role_name))
     elif role_kind == 'Role':
-      role_data = roles.get((binding_namespace, role_name))
+      role_data = roles.get((cluster_key, binding_namespace, role_name))
 
     role_reasons: List[str] = []
     if role_kind == 'ClusterRole' and role_name == 'cluster-admin':
@@ -355,8 +363,8 @@ def FindInsecureRbacBindings(
     for subject in binding.get('subjects') or []:
       if not isinstance(subject, dict):
         continue
-      subject_kind = subject.get('kind', '')
-      subject_name = subject.get('name', '')
+      subject_kind = subject.get('kind') or ''
+      subject_name = subject.get('name') or ''
       subject_namespace = subject.get('namespace') or (
           binding_namespace if subject_kind == 'ServiceAccount' else '')
 
@@ -366,6 +374,8 @@ def FindInsecureRbacBindings(
           reasons.append(
               'Public/wildcard subject "{0:s}" bound to {1:s}/{2:s}'.format(
                   subject_name, role_kind, role_name))
+          reasons.extend(role_reasons)
+        elif role_reasons:
           reasons.extend(role_reasons)
       elif role_reasons and not _IsSystemSubject(
           subject_kind, subject_name, subject_namespace):
@@ -396,8 +406,8 @@ class GoogleCloudAsset:
 
   Attributes:
     project_id (str): Google Cloud project ID.
-    billing_project (Optional[str]): Optional quota/billing project sent via
-        the ``X-Goog-User-Project`` HTTP header.
+    billing_project (str): Optional. Quota/billing project sent via
+        the `X-Goog-User-Project` HTTP header.
   """
 
   CLOUD_ASSET_API_VERSION = 'v1'
@@ -412,8 +422,8 @@ class GoogleCloudAsset:
 
     Args:
       project_id (str): Google Cloud project ID.
-      billing_project (Optional[str]): Optional quota/billing project ID for
-          ``X-Goog-User-Project`` header propagation.
+      billing_project (str): Optional. Quota/billing project ID for
+          `X-Goog-User-Project` header propagation.
     """
     self.project_id = project_id
     self.billing_project = billing_project
@@ -436,16 +446,16 @@ class GoogleCloudAsset:
     """Lists assets in the project via cloudasset.googleapis.com v1 assets.list.
 
     Args:
-      asset_types (Optional[List[str]]): Optional list of CAI asset types to
-          filter on (e.g. ``['k8s.io/Pod']``).
+      asset_types (List[str]): Optional. List of CAI asset types to
+          filter on (e.g. `['k8s.io/Pod']`).
       content_type (str): Optional. Asset content type. Defaults to
-          ``'RESOURCE'``.
-      read_time (Optional[str]): Optional. RFC3339 timestamp within the last
+          `'RESOURCE'`.
+      read_time (str): Optional. RFC3339 timestamp within the last
           35 days for point-in-time queries.
-      billing_project (Optional[str]): Optional. Overrides the instance's
-          ``billing_project`` for the ``X-Goog-User-Project`` request header.
+      billing_project (str): Optional. Overrides the instance's
+          `billing_project` for the `X-Goog-User-Project` request header.
       page_size (int): Optional. Maximum number of assets per page (capped at
-          ``MAX_PAGE_SIZE`` = 1000).
+          `MAX_PAGE_SIZE` = 1000).
 
     Returns:
       List[Dict[str, Any]]: List of Cloud Asset Inventory asset dictionaries.
@@ -498,27 +508,25 @@ class GoogleCloudAsset:
     """Lists and groups GKE assets in the project via Cloud Asset Inventory.
 
     Args:
-      cluster_name (Optional[str]): Optional. Filter to a single GKE cluster
-          name.
-      location (Optional[str]): Optional. Filter to a specific GKE region or
-          zone.
-      asset_types (Optional[List[str]]): Optional. Explicit list of CAI asset
-          types to request. If omitted, defaults to ``GKE_CORE_ASSET_TYPES``
-          plus workloads/RBAC according to ``include_workloads`` and
-          ``include_rbac``.
-      read_time (Optional[str]): Optional. RFC3339 point-in-time timestamp
+      cluster_name (str): Optional. Filter to a single GKE cluster name.
+      location (str): Optional. Filter to a specific GKE region or zone.
+      asset_types (List[str]): Optional. Explicit list of CAI asset
+          types to request. If omitted, defaults to `GKE_CORE_ASSET_TYPES`
+          plus workloads/RBAC according to `include_workloads` and
+          `include_rbac`.
+      read_time (str): Optional. RFC3339 point-in-time timestamp
           (up to 35 days in the past).
-      billing_project (Optional[str]): Optional. Quota/billing project for
-          ``X-Goog-User-Project``.
-      include_workloads (bool): Optional. Include ``GKE_WORKLOAD_ASSET_TYPES``
-          when ``asset_types`` is omitted. Defaults to True.
-      include_rbac (bool): Optional. Include ``GKE_RBAC_ASSET_TYPES`` when
-          ``asset_types`` is omitted. Defaults to True.
+      billing_project (str): Optional. Quota/billing project for
+          `X-Goog-User-Project`.
+      include_workloads (bool): Optional. Include `GKE_WORKLOAD_ASSET_TYPES`
+          when `asset_types` is omitted. Defaults to True.
+      include_rbac (bool): Optional. Include `GKE_RBAC_ASSET_TYPES` when
+          `asset_types` is omitted. Defaults to True.
 
     Returns:
       Dict[str, List[Dict[str, Any]]]: Grouped asset dictionary keyed by
-          ``clusters``, ``node_pools``, ``nodes``, ``pods``, ``services``,
-          ``ingresses``, ``network_policies``, ``workloads``, and ``rbac``.
+          `clusters`, `node_pools`, `nodes`, `pods`, `services`,
+          `ingresses`, `network_policies`, `workloads`, and `rbac`.
     """
     if asset_types is None:
       effective_types = list(GKE_CORE_ASSET_TYPES)
@@ -539,7 +547,7 @@ class GoogleCloudAsset:
     if cluster_name or location:
       filtered: List[Dict[str, Any]] = []
       for asset in assets:
-        parsed = ParseGkeClusterFromAssetName(asset.get('name', ''))
+        parsed = ParseGkeClusterFromAssetName(asset.get('name') or '')
         if not parsed:
           continue
         asset_location, asset_cluster = parsed
