@@ -115,8 +115,12 @@ class GoogleCloudAssetTest(unittest.TestCase):
 
     cai = cloudasset.GoogleCloudAsset(
         'target-proj', billing_project='billing-proj')
-    cai.ListAssets()
+    cai.ListAssets(page_size=0)
     self.assertEqual(req.headers['X-Goog-User-Project'], 'billing-proj')
+    self.assertEqual(
+        mock_cai_api.return_value.assets.return_value.list.call_args.kwargs[
+            'pageSize'],
+        1)
 
     req.execute.side_effect = DefaultCredentialsError('no creds')
     with self.assertRaises(errors.CredentialsConfigurationError):

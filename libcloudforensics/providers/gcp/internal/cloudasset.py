@@ -545,24 +545,26 @@ class GoogleCloudAsset:
       content_type (str): Optional. Asset content type. Defaults to
           `'RESOURCE'`.
       read_time (str): Optional. RFC3339 timestamp within the last
-          35 days for point-in-time queries.
+          `MAX_HISTORY_DAYS` (35) days for point-in-time queries.
       billing_project (str): Optional. Overrides the instance's
           `billing_project` for the `X-Goog-User-Project` request header.
-      page_size (int): Optional. Maximum number of assets per page (capped at
-          `MAX_PAGE_SIZE` = 1000).
+      page_size (int): Optional. Maximum number of assets per page (clamped to
+          `[1, MAX_PAGE_SIZE]`).
 
     Returns:
       List[Dict[str, Any]]: List of Cloud Asset Inventory asset dictionaries.
 
     Raises:
       CredentialsConfigurationError: If Application Default Credentials fail.
+      googleapiclient.errors.HttpError: If the Cloud Asset Inventory API
+          returns an HTTP error (e.g. 403 Permission Denied or API disabled).
     """
     effective_billing = billing_project or self.billing_project
     service = self.CaiApi().assets()  # pylint: disable=no-member
     kwargs: Dict[str, Any] = {
         'parent': 'projects/{0:s}'.format(self.project_id),
         'contentType': content_type,
-        'pageSize': min(page_size, self.MAX_PAGE_SIZE),
+        'pageSize': max(1, min(page_size, self.MAX_PAGE_SIZE)),
     }
     if asset_types:
       kwargs['assetTypes'] = asset_types
