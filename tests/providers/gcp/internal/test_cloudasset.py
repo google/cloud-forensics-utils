@@ -749,6 +749,17 @@ class GoogleCloudAssetTest(unittest.TestCase):
                     {'kind': 'Group', 'name': 'system:unauthenticated'},
                 ],
             }),
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/ClusterRoleBinding',
+            'clusterrolebindings/unauth-basic-user',
+            {
+                'metadata': {'name': 'unauth-basic-user'},
+                'roleRef': {'kind': 'ClusterRole', 'name': 'system:basic-user'},
+                'subjects': [
+                    {'kind': 'Group', 'name': 'system:authenticated'},
+                    {'kind': 'Group', 'name': 'system:unauthenticated'},
+                ],
+            }),
     ]
 
     findings = cloudasset.FindInsecureRbacBindings(assets)
@@ -760,7 +771,103 @@ class GoogleCloudAssetTest(unittest.TestCase):
             ('unauth-discovery', 'system:anonymous'),
             ('anon-public-info', 'system:anonymous'),
             ('unauth-trust-bundle', 'system:unauthenticated'),
+            ('unauth-basic-user', 'system:unauthenticated'),
         })
+
+  def testFindInsecureRbacBindingsRoleBindingClusterRoleAndNsGroup(
+      self) -> None:
+    """Tests RoleBinding -> ClusterRole and system:serviceaccounts:<ns>."""
+    assets = [
+        # RoleBinding referencing ClusterRole/cluster-admin -> MUST flag
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/RoleBinding',
+            'namespaces/prod/rolebindings/prod-admin-rb',
+            {
+                'metadata': {'name': 'prod-admin-rb', 'namespace': 'prod'},
+                'roleRef': {'kind': 'ClusterRole', 'name': 'cluster-admin'},
+                'subjects': [
+                    {'kind': 'User', 'name': 'alice@example.com'},
+                    {'kind': 'Group', 'name': 'system:serviceaccounts:prod'},
+                ],
+            }),
+        # Custom privileged ClusterRole referenced via RoleBinding by a
+        # namespace SA group -> MUST flag
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/ClusterRole',
+            'clusterroles/role-binder',
+            {
+                'metadata': {'name': 'role-binder'},
+                'rules': [
+                    {
+                        'apiGroups': ['rbac.authorization.k8s.io'],
+                        'resources': ['roles'],
+                        'verbs': ['bind'],
+                    },
+                ],
+            }),
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/RoleBinding',
+            'namespaces/staging/rolebindings/staging-binder-rb',
+            {
+                'metadata': {
+                    'name': 'staging-binder-rb',
+                    'namespace': 'staging',
+                },
+                'roleRef': {'kind': 'ClusterRole', 'name': 'role-binder'},
+                'subjects': [
+                    {
+                        'kind': 'Group',
+                        'name': 'system:serviceaccounts:staging',
+                    },
+                ],
+            }),
+        # Benign ClusterRole bound to namespace SA group -> NOT flagged
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/ClusterRole',
+            'clusterroles/pod-reader',
+            {
+                'metadata': {'name': 'pod-reader'},
+                'rules': [{'resources': ['pods'], 'verbs': ['get', 'list']}],
+            }),
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/RoleBinding',
+            'namespaces/staging/rolebindings/staging-reader-rb',
+            {
+                'metadata': {
+                    'name': 'staging-reader-rb',
+                    'namespace': 'staging',
+                },
+                'roleRef': {'kind': 'ClusterRole', 'name': 'pod-reader'},
+                'subjects': [
+                    {
+                        'kind': 'Group',
+                        'name': 'system:serviceaccounts:staging',
+                    },
+                ],
+            }),
+    ]
+
+    findings = cloudasset.FindInsecureRbacBindings(assets)
+    by_key = {(f['binding_name'], f['subject_name']): f for f in findings}
+    self.assertEqual(
+        set(by_key.keys()),
+        {
+            ('prod-admin-rb', 'alice@example.com'),
+            ('prod-admin-rb', 'system:serviceaccounts:prod'),
+            ('staging-binder-rb', 'system:serviceaccounts:staging'),
+        })
+    prod_ns_group = by_key[('prod-admin-rb', 'system:serviceaccounts:prod')]
+    self.assertEqual(prod_ns_group['binding_kind'], 'RoleBinding')
+    self.assertEqual(prod_ns_group['namespace'], 'prod')
+    self.assertEqual(prod_ns_group['role_kind'], 'ClusterRole')
+    self.assertEqual(prod_ns_group['role_name'], 'cluster-admin')
+    self.assertIn('Bound to cluster-admin', prod_ns_group['reason'])
+
+    staging_binder = by_key[
+        ('staging-binder-rb', 'system:serviceaccounts:staging')]
+    self.assertEqual(staging_binder['binding_kind'], 'RoleBinding')
+    self.assertEqual(staging_binder['role_kind'], 'ClusterRole')
+    self.assertIn('bind', staging_binder['reason'])
 
   def testProjectCloudAssetProperty(self) -> None:
     """Tests GoogleCloudProject.cloudasset lazy initialization."""
