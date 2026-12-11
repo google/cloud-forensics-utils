@@ -595,6 +595,98 @@ class GoogleCloudAssetTest(unittest.TestCase):
             'system:serviceaccount:kube-system:grp',
         })
 
+  def testFindInsecureRbacBindingsScopedPublicRoleAllowlist(self) -> None:
+    """Tests public-role allowlist is scoped per (role, subject) pair."""
+    assets = [
+        # Default bindings -> MUST be ignored
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/ClusterRoleBinding',
+            'clusterrolebindings/default-discovery',
+            {
+                'metadata': {'name': 'default-discovery'},
+                'roleRef': {'kind': 'ClusterRole', 'name': 'system:discovery'},
+                'subjects': [
+                    {'kind': 'Group', 'name': 'system:authenticated'},
+                ],
+            }),
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/ClusterRoleBinding',
+            'clusterrolebindings/default-trust-bundle',
+            {
+                'metadata': {'name': 'default-trust-bundle'},
+                'roleRef': {
+                    'kind': 'ClusterRole',
+                    'name': 'system:cluster-trust-bundle-discovery',
+                },
+                'subjects': [
+                    {'kind': 'Group', 'name': 'system:serviceaccounts'},
+                ],
+            }),
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/ClusterRoleBinding',
+            'clusterrolebindings/default-oidc',
+            {
+                'metadata': {'name': 'default-oidc'},
+                'roleRef': {
+                    'kind': 'ClusterRole',
+                    'name': 'system:service-account-issuer-discovery',
+                },
+                'subjects': [
+                    {'kind': 'Group', 'name': 'system:serviceaccounts'},
+                ],
+            }),
+        # Unexpected anonymous/unauthenticated bindings on allowlisted roles ->
+        # MUST be flagged
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/ClusterRoleBinding',
+            'clusterrolebindings/unauth-discovery',
+            {
+                'metadata': {'name': 'unauth-discovery'},
+                'roleRef': {'kind': 'ClusterRole', 'name': 'system:discovery'},
+                'subjects': [
+                    {'kind': 'Group', 'name': 'system:unauthenticated'},
+                    {'kind': 'User', 'name': 'system:anonymous'},
+                ],
+            }),
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/ClusterRoleBinding',
+            'clusterrolebindings/anon-public-info',
+            {
+                'metadata': {'name': 'anon-public-info'},
+                'roleRef': {
+                    'kind': 'ClusterRole',
+                    'name': 'system:public-info-viewer',
+                },
+                'subjects': [
+                    {'kind': 'User', 'name': 'system:anonymous'},
+                ],
+            }),
+        _MakeRbacAsset(
+            'rbac.authorization.k8s.io/ClusterRoleBinding',
+            'clusterrolebindings/unauth-trust-bundle',
+            {
+                'metadata': {'name': 'unauth-trust-bundle'},
+                'roleRef': {
+                    'kind': 'ClusterRole',
+                    'name': 'system:cluster-trust-bundle-discovery',
+                },
+                'subjects': [
+                    {'kind': 'Group', 'name': 'system:unauthenticated'},
+                ],
+            }),
+    ]
+
+    findings = cloudasset.FindInsecureRbacBindings(assets)
+    flagged_pairs = {(f['binding_name'], f['subject_name']) for f in findings}
+    self.assertEqual(
+        flagged_pairs,
+        {
+            ('unauth-discovery', 'system:unauthenticated'),
+            ('unauth-discovery', 'system:anonymous'),
+            ('anon-public-info', 'system:anonymous'),
+            ('unauth-trust-bundle', 'system:unauthenticated'),
+        })
+
   def testProjectCloudAssetProperty(self) -> None:
     """Tests GoogleCloudProject.cloudasset lazy initialization."""
     proj = gcp_project.GoogleCloudProject('fake-project')

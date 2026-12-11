@@ -17,7 +17,8 @@
 import copy
 import re
 from typing import (
-    TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Tuple, Union
+    TYPE_CHECKING, Any, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple,
+    Union
 )
 
 from google.auth.credentials import CredentialsWithQuotaProject
@@ -104,13 +105,24 @@ PUBLIC_OR_WILDCARD_SUBJECTS = frozenset({
     'system:serviceaccounts',
 })
 
-DEFAULT_PUBLIC_ROLE_ALLOWLIST = frozenset({
-    'system:public-info-viewer',
-    'system:discovery',
-    'system:basic-user',
-    'system:service-account-issuer-discovery',
-    'system:oauth-token-deleter',
-})
+# Maps built-in K8s/GKE ClusterRoles to the specific public/wildcard Group
+# subjects they are bound to by default, so unexpected anonymous or
+# unauthenticated bindings to those roles are still flagged.
+DEFAULT_PUBLIC_ROLE_ALLOWLIST: Dict[str, FrozenSet[str]] = {
+    'system:public-info-viewer': frozenset({
+        'system:authenticated',
+        'system:unauthenticated',
+    }),
+    'system:discovery': frozenset({'system:authenticated'}),
+    'system:basic-user': frozenset({'system:authenticated'}),
+    'system:service-account-issuer-discovery': frozenset({
+        'system:serviceaccounts',
+    }),
+    'system:cluster-trust-bundle-discovery': frozenset({
+        'system:serviceaccounts',
+    }),
+    'system:oauth-token-deleter': frozenset({'system:authenticated'}),
+}
 
 SYSTEM_SERVICE_ACCOUNT_NAMESPACES = frozenset({
     'kube-system',
@@ -378,9 +390,9 @@ def FindInsecureRbacBindings(
     else:
       role_reasons.extend(_AnalyzeRoleRules(role_data))
 
-    is_default_public_role = (
-        role_kind == 'ClusterRole'
-        and role_name in DEFAULT_PUBLIC_ROLE_ALLOWLIST
+    allowed_public_subjects: FrozenSet[str] = (
+        DEFAULT_PUBLIC_ROLE_ALLOWLIST.get(role_name, frozenset())
+        if role_kind == 'ClusterRole' else frozenset()
     )
 
     for subject in binding.get('subjects') or []:
@@ -393,7 +405,11 @@ def FindInsecureRbacBindings(
 
       reasons: List[str] = []
       if subject_name in PUBLIC_OR_WILDCARD_SUBJECTS:
-        if not is_default_public_role:
+        is_allowlisted_public_pair = (
+            subject_kind == 'Group'
+            and subject_name in allowed_public_subjects
+        )
+        if not is_allowlisted_public_pair:
           reasons.append(
               'Public/wildcard subject "{0:s}" bound to {1:s}/{2:s}'.format(
                   subject_name, role_kind, role_name))
