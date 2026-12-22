@@ -306,7 +306,7 @@ class GoogleCloudStorage:
       logger.info('Created temporary directory {0:s}'.format(outputdir))
       out_file = os.path.join(outputdir, os.path.basename(filename))
 
-    stat = shutil.disk_usage(os.path.dirname(outputdir))
+    stat = shutil.disk_usage(os.path.dirname(os.path.abspath(out_file)))
     om = self.GetObjectMetadata(gcs_path)
     if 'size' not in om:
       logger.warning('Unable to retrieve object metadata before fetching')

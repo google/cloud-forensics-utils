@@ -14,6 +14,9 @@
 # limitations under the License.
 """Tests for the gcp module - storage.py"""
 
+import os
+import shutil
+import tempfile
 import typing
 import unittest
 from unittest import mock
@@ -44,6 +47,39 @@ class GoogleCloudStorageTest(unittest.TestCase):
     self.assertEqual(gcp_mocks.MOCK_GCS_OBJECT_METADATA, get_results)
     self.assertEqual('5555555555', get_results['size'])
     self.assertEqual('MzFiYWIzY2M0MTJjNGMzNjUyZDMyNWFkYWMwODA5YTEgIGNvdW50MQo=', get_results['md5Hash'])
+
+  @typing.no_type_check
+  @mock.patch('googleapiclient.http.MediaIoBaseDownload')
+  @mock.patch('libcloudforensics.providers.gcp.internal.storage.GoogleCloudStorage.GetObjectMetadata')
+  @mock.patch('libcloudforensics.providers.gcp.internal.storage.GoogleCloudStorage.GcsApi')
+  def testGetObject(self, _mock_gcs_api, mock_get_metadata, mock_downloader):
+    """Test GCS object download, with and without an explicit out_file."""
+    mock_get_metadata.return_value = {'size': '10'}
+    mock_status = mock.Mock(total_size=10)
+    mock_status.progress.return_value = 1.0
+    mock_downloader.return_value.next_chunk.return_value = (mock_status, True)
+
+    # Without out_file, a temporary file named after the object is created,
+    # and free space is checked in the directory that holds it.
+    with mock.patch.object(
+        shutil, 'disk_usage', wraps=shutil.disk_usage) as mock_disk_usage:
+      out_file = gcp_mocks.FAKE_GCS.GetObject('gs://fake-bucket/foo/fake.img')
+    self.addCleanup(shutil.rmtree, os.path.dirname(out_file))
+    self.assertEqual('fake.img', os.path.basename(out_file))
+    self.assertTrue(os.path.exists(out_file))
+    mock_disk_usage.assert_called_once_with(os.path.dirname(out_file))
+
+    # With out_file, the object is written to the requested path, and free
+    # space is checked in the directory of that path.
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      requested = os.path.join(tmp_dir, 'output.img')
+      with mock.patch.object(
+          shutil, 'disk_usage', wraps=shutil.disk_usage) as mock_disk_usage:
+        out_file = gcp_mocks.FAKE_GCS.GetObject(
+            'gs://fake-bucket/foo/fake.img', out_file=requested)
+      self.assertEqual(requested, out_file)
+      self.assertTrue(os.path.exists(requested))
+      mock_disk_usage.assert_called_once_with(tmp_dir)
 
   @typing.no_type_check
   @mock.patch('libcloudforensics.providers.gcp.internal.storage.GoogleCloudStorage.GcsApi')
