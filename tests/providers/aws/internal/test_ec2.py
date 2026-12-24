@@ -30,6 +30,20 @@ class AWSInstanceTest(unittest.TestCase):
 
   @typing.no_type_check
   @mock.patch('libcloudforensics.providers.aws.internal.account.AWSAccount.ResourceApi')
+  def testPublicIpAddress(self, mock_resource_api):
+    """Read the current public address in the instance's own region."""
+    resource_instance = mock_resource_api.return_value.Instance.return_value
+    resource_instance.public_ip_address = '203.0.113.10'
+    instance = aws_mocks.FAKE_INSTANCE
+    self.assertEqual('203.0.113.10', instance.public_ip_address)
+    mock_resource_api.assert_called_with('ec2', region=instance.region)
+    mock_resource_api.return_value.Instance.assert_called_with(instance.instance_id)
+
+    resource_instance.public_ip_address = None
+    self.assertIsNone(instance.public_ip_address)
+
+  @typing.no_type_check
+  @mock.patch('libcloudforensics.providers.aws.internal.account.AWSAccount.ResourceApi')
   @mock.patch('libcloudforensics.providers.aws.internal.account.AWSAccount.ClientApi')
   def testGetBootVolume(self, mock_ec2_api, mock_resource_api):
     """Test that the boot volume is retrieved if existing."""
@@ -46,6 +60,22 @@ class AWSInstanceTest(unittest.TestCase):
 class EC2Test(unittest.TestCase):
   """Test the EC2 class."""
   # pylint: disable=line-too-long
+
+  @typing.no_type_check
+  @mock.patch('libcloudforensics.providers.aws.internal.account.AWSAccount.ResourceApi')
+  @mock.patch('libcloudforensics.providers.aws.internal.account.AWSAccount.ClientApi')
+  def testLocalZoneInstancePublicIp(self, mock_client_api, mock_resource_api):
+    """Look up a Local Zone instance in the region used to list it."""
+    mock_client_api.return_value.describe_instances.return_value = {
+        'Reservations': [{'Instances': [{
+            'InstanceId': 'i-local',
+            'Placement': {'AvailabilityZone': 'us-west-2-lax-1a'},
+            'State': {'Name': 'running'}
+        }]}]}
+    mock_resource_api.return_value.Instance.return_value.public_ip_address = '203.0.113.10'
+    instance = aws_mocks.FAKE_AWS_ACCOUNT.ec2.ListInstances(region='us-west-2')['i-local']
+    self.assertEqual('203.0.113.10', instance.public_ip_address)
+    mock_resource_api.assert_called_with('ec2', region='us-west-2')
 
   @typing.no_type_check
   @mock.patch('libcloudforensics.providers.aws.internal.account.AWSAccount.ClientApi')

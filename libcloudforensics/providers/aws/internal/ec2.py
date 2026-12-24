@@ -70,6 +70,13 @@ class AWSInstance:
     self.vpc = vpc
     self.name = name
 
+  @property
+  def public_ip_address(self) -> Optional[str]:
+    """Return the current public IPv4 address, if one is assigned."""
+    instance = self.aws_account.ResourceApi(
+        common.EC2_SERVICE, region=self.region).Instance(self.instance_id)
+    return instance.public_ip_address
+
   def GetBootVolume(self) -> 'ebs.AWSVolume':
     """Get the instance's boot volume.
 
@@ -249,7 +256,8 @@ class EC2:
           instance_id = instance['InstanceId']
           vpc = instance.get('VpcId', None)
           aws_instance = AWSInstance(
-              self.aws_account, instance_id, zone[:-1], zone, vpc)
+              self.aws_account, instance_id,
+              region or self.aws_account.default_region, zone, vpc)
 
           for tag in instance.get('Tags', []):
             if tag.get('Key') == 'Name':
