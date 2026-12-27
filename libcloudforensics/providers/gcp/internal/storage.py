@@ -134,9 +134,10 @@ class GoogleCloudStorage:
       (https://cloud.google.com/storage/docs/json_api/v1/buckets#resource)
     """
     gcs_buckets = self.GcsApi().buckets() # pylint: disable=no-member
-    request = gcs_buckets.list(project=self.project_id)
-    objects: List[Dict[str, Any]] = request.execute().get('items', [])
-    return objects
+    responses = common.ExecuteRequest(
+        gcs_buckets, 'list', {'project': self.project_id})
+    return [
+        item for response in responses for item in response.get('items', [])]
 
   def ListBucketObjects(self, bucket: str) -> List[Dict[str, Any]]:
     """List objects (with metadata) in a Google Cloud Storage bucket.
@@ -151,9 +152,9 @@ class GoogleCloudStorage:
       # Can change to removeprefix() in 3.9
       bucket = bucket[5:]
     gcs_objects = self.GcsApi().objects() # pylint: disable=no-member
-    request = gcs_objects.list(bucket=bucket)
-    objects: List[Dict[str, Any]] = request.execute().get('items', [])
-    return objects
+    responses = common.ExecuteRequest(gcs_objects, 'list', {'bucket': bucket})
+    return [
+        item for response in responses for item in response.get('items', [])]
 
   def DeleteObject(self, gcs_path: str) -> None:
     """Deletes an object in a Google Cloud Storage bucket.

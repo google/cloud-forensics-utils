@@ -69,6 +69,28 @@ class GoogleCloudStorageTest(unittest.TestCase):
 
   @typing.no_type_check
   @mock.patch('libcloudforensics.providers.gcp.internal.storage.GoogleCloudStorage.GcsApi')
+  def testListMultiplePages(self, mock_gcs_api):
+    """Test that GCS List operations return the items of every page."""
+    pages = [
+        {'items': [{'name': 'first'}], 'nextPageToken': 'token'},
+        {'items': [{'name': 'second'}]}
+    ]
+    expected = [{'name': 'first'}, {'name': 'second'}]
+
+    api_list_bucket = mock_gcs_api.return_value.buckets.return_value.list
+    api_list_bucket.return_value.execute.side_effect = pages
+    self.assertEqual(expected, gcp_mocks.FAKE_GCS.ListBuckets())
+    api_list_bucket.assert_called_with(
+        project='fake-target-project', pageToken='token')
+
+    api_list_object = mock_gcs_api.return_value.objects.return_value.list
+    api_list_object.return_value.execute.side_effect = pages
+    self.assertEqual(
+        expected, gcp_mocks.FAKE_GCS.ListBucketObjects('gs://fake-bucket'))
+    api_list_object.assert_called_with(bucket='fake-bucket', pageToken='token')
+
+  @typing.no_type_check
+  @mock.patch('libcloudforensics.providers.gcp.internal.storage.GoogleCloudStorage.GcsApi')
   def testGetBucketACLs(self, mock_gcs_api):
     """Test GCS ACL List operation."""
     api_acl_object = mock_gcs_api.return_value.bucketAccessControls.return_value.list
